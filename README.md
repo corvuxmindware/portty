@@ -7,6 +7,9 @@ encrypted peer-to-peer connection. Pair once, then watch and control shells,
 resume saved hosts, transfer files, and handle coding-agent approvals from the
 mobile app.
 
+See the [release notes](packaging/RELEASE-NOTES.md) for changes and the distinction
+between published CLI releases and mobile build submissions.
+
 The desktop product is command-line only:
 
 - `portty` wraps a shell or command and mirrors it locally and remotely.

@@ -1,7 +1,8 @@
-import { createEffect, createMemo, createSignal, For, Index, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, on, onCleanup, onMount, Show } from "solid-js";
 import type { JSX } from "solid-js";
 import { Icon, type IconName } from "./Icon";
 import { orderedOptions } from "./lib/approval";
+import { permissionPlace } from "./lib/computerName";
 import type {
   AgentPermission,
   AgentPlanEntry,
@@ -16,6 +17,7 @@ import type {
 } from "./lib/portty";
 import { openExternal } from "./lib/portty";
 import { safeLine, safeText } from "./lib/safeText";
+import type { SessionDraft } from "./lib/sessionDrafts";
 import {
   exactAllowRule,
   dedupePermissionLabel,
@@ -47,6 +49,9 @@ type FeedItem =
 type ToolItem = Extract<FeedItem, { type: "tool" }>;
 
 interface AgentViewProps {
+  hostName: string;
+  draftSlot: SessionDraft;
+  registerDismiss: (handler: (() => boolean) | null) => void;
   session?: SessionInfo;
   events: AgentTimelineEvent[];
   permissions: AgentPermission[];
@@ -511,7 +516,15 @@ function ConfigControl(props: {
 }
 
 export function AgentView(props: AgentViewProps) {
-  const [draft, setDraft] = createSignal("");
+  const draftSlot = props.draftSlot;
+  const [draft, updateDraft] = createSignal(draftSlot.read());
+  const [commandsDismissed, setCommandsDismissed] = createSignal(false);
+  const setDraft = (text: string) => {
+    updateDraft(text);
+    draftSlot.write(text);
+    setCommandsDismissed(false);
+  };
+  let composing = false;
   const [showPolicy, setShowPolicy] = createSignal(false);
   // Agent settings (model, effort, session mode, context usage) live behind the
   // gear rather than in a strip above the composer. That strip was a horizontal
@@ -519,6 +532,18 @@ export function AgentView(props: AgentViewProps) {
   // edge - the context counter was already unreadable - while permanently
   // spending two rows of the conversation on settings you change rarely.
   const [showSettings, setShowSettings] = createSignal(false);
+  const [showApprovalConversation, setShowApprovalConversation] = createSignal(false);
+  let approvalReview: HTMLDivElement | undefined;
+  createEffect(on(
+    () => props.permissions[0]?.tool_call.tool_call_id,
+    (request) => {
+      setShowApprovalConversation(false);
+      if (request) queueMicrotask(() => {
+        composer?.blur();
+        approvalReview?.focus({ preventScroll: true });
+      });
+    },
+  ));
   /** One panel at a time - two stacked sheets would bury the feed entirely. */
   const togglePolicy = () => {
     setShowPolicy((open) => !open);
@@ -604,6 +629,7 @@ export function AgentView(props: AgentViewProps) {
     usage() !== undefined;
 
   const slashCommands = createMemo(() => {
+    if (commandsDismissed()) return [];
     const value = draft().trimStart();
     if (!value.startsWith("/") || value.includes(" ")) return [];
     const query = value.slice(1).toLowerCase();
@@ -693,8 +719,25 @@ export function AgentView(props: AgentViewProps) {
     setPendingYolo(null);
     applyTier(scope, "yolo");
   };
+  const dismissLayer = () => {
+    if (pendingYolo()) { setPendingYolo(null); return true; }
+    if (showPolicy()) { setShowPolicy(false); return true; }
+    if (showSettings()) { setShowSettings(false); return true; }
+    if (showGrants()) { setShowGrants(false); armStanding(null); return true; }
+    if (showApprovalConversation()) { setShowApprovalConversation(false); return true; }
+    if (slashCommands().length) { setCommandsDismissed(true); return true; }
+    return false;
+  };
+  props.registerDismiss(dismissLayer);
+  onCleanup(() => props.registerDismiss(null));
   let scroller: HTMLDivElement | undefined;
   let composer: HTMLTextAreaElement | undefined;
+  onMount(() => {
+    if (composer && draft()) {
+      composer.style.height = "auto";
+      composer.style.height = `${composer.scrollHeight}px`;
+    }
+  });
   // Follow the stream only while the user is already at (or near) the bottom.
   // Scrolling up to read must not be yanked back down by the next chunk. Plain
   // variable, not a signal - it must never re-run the effect. Instant (not
@@ -731,13 +774,20 @@ export function AgentView(props: AgentViewProps) {
   };
 
   return (
-    <div class="portty-agent-screen">
+    <div class="portty-agent-screen" classList={{
+      "portty-agent-screen--has-permission": props.permissions.length > 0,
+      "portty-agent-screen--reviewing": props.permissions.length > 0 && !showApprovalConversation(),
+      "portty-agent-screen--panel-open": showPolicy() || showSettings(),
+    }}>
       <header class="portty-header portty-agent-header">
-        <button class="portty-icon-btn" onClick={props.onBack} title="Back to sessions">
+        <button class="portty-icon-btn" onClick={props.onBack} title="Back to sessions" aria-label="Back to sessions">
           <Icon name="arrow-left" />
         </button>
         <span class="portty-agent-mark">AI</span>
-        <span class="portty-header-title truncate">{props.session?.title ?? "Agent"}</span>
+        <span class="portty-agent-identity">
+          <span class="portty-header-title">{props.session?.title ?? "Agent"}</span>
+          <span class="portty-agent-host">{props.hostName}</span>
+        </span>
         {/* One group, pushed right, with a tighter gap than the header's own -
             so the controls read as a related cluster instead of three items
             floating at even spacing from the title. */}
@@ -1096,24 +1146,25 @@ export function AgentView(props: AgentViewProps) {
 
       </div>
 
-      {/* Approvals are the product's whole reason to interrupt a user, so they
-          live in a FIXED layer above the toolbar - never inside the scroller,
-          where reading back through a long turn hides them below the fold.
-          The layer itself is capped, so a card longer than the cap used to push
-          its own buttons past the bottom edge: the standing grants and Dismiss
-          were unreachable on a 16 Pro, and on an SE the cut landed on Allow and
-          Reject themselves. The card is now its own scroller with the decision
-          row pinned to its bottom - the detail scrolls, the choice never moves
-          off screen.
-
-          Only the FRONT request is rendered. Two cards cannot both keep a pinned
-          decision row inside one bounded layer, and the old stack did not try -
-          the second card sat entirely below the scroll with nothing on screen
-          admitting it existed. One decision at a time, with the queue depth
-          stated on the card, also means a reflex tap can only ever answer the
-          request the user is actually looking at. */}
+      {/* Review uses the available screen so compact phones show the actual
+          operation and warning. Conversation context is an explicit toggle;
+          only the front queued request owns the pinned Allow/Reject row. */}
       <Show when={props.permissions.length > 0}>
-        <div class="portty-agent-permission-layer">
+        <div
+          ref={approvalReview}
+          class="portty-agent-permission-layer"
+          classList={{ "portty-agent-permission-layer--compact": showApprovalConversation() }}
+          role="region"
+          aria-label="Approval review"
+          tabIndex={-1}
+        >
+          <button
+            class="portty-approval-context-toggle"
+            aria-expanded={showApprovalConversation()}
+            onClick={() => setShowApprovalConversation((show) => !show)}
+          >
+            {showApprovalConversation() ? "Expand approval review" : "Show conversation"}
+          </button>
           <For each={props.permissions.slice(0, 1)}>
             {(request) => {
               // Everything the user needs to decide, resolved ONCE per card:
@@ -1158,9 +1209,31 @@ export function AgentView(props: AgentViewProps) {
               let bodyEl: HTMLDivElement | undefined;
               const revealGrants = () => {
                 requestAnimationFrame(() => {
-                  bodyEl?.scrollTo({ top: bodyEl.scrollHeight, behavior: "smooth" });
+                  bodyEl?.scrollTo({
+                    top: bodyEl.scrollHeight,
+                    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+                  });
                 });
               };
+              const secondaryActions = () => (
+                <div class="portty-agent-permission-secondary">
+                  <Show when={hasGrants()}>
+                    <button
+                      class="is-grants"
+                      aria-expanded={showGrants()}
+                      onClick={() => {
+                        armStanding(null);
+                        setShowGrants((open) => !open);
+                        if (showGrants()) revealGrants();
+                      }}
+                    >
+                      {showGrants() ? "Hide grants" : "Remember…"}
+                      <Icon name={showGrants() ? "chevron-up" : "chevron-down"} />
+                    </button>
+                  </Show>
+                  <button class="is-reject" onClick={() => props.onDecision(request, null)}>Dismiss</button>
+                </div>
+              );
               return (
               <div class="portty-agent-permission" data-risk={risk()}>
                 <div class="portty-agent-permission-head">
@@ -1189,6 +1262,12 @@ export function AgentView(props: AgentViewProps) {
                     watchOverflow(el);
                   }}
                 >
+                {/* Where this would happen. The agent and its tools run on the
+                    computer, never on this device - say so at the exact moment
+                    someone is asked to allow them. */}
+                <p class="portty-agent-permission-where">
+                  {permissionPlace(category(), props.hostName)}
+                </p>
                 <code class="portty-agent-permission-title">{safeLine(request.tool_call.title)}</code>
                 <Show when={isSensitive()}>
                   <p class="portty-agent-permission-sensitive">
@@ -1213,6 +1292,7 @@ export function AgentView(props: AgentViewProps) {
                 <Show when={detail()}>
                   <pre class="portty-agent-permission-detail">{safeText(formatPermissionDetail(detail()) ?? "")}</pre>
                 </Show>
+                {secondaryActions()}
                 {/* Standing grants live in the SCROLL region, not the pinned
                     row. Expanded, they are three tall buttons carrying scope
                     text and a canonical-input line - on a 667pt phone that
@@ -1296,28 +1376,6 @@ export function AgentView(props: AgentViewProps) {
                       </button>
                     )}
                   </For>
-                  {/* The disclosure itself. It states that what is behind it
-                      persists - a bare "More options" would let someone open it
-                      expecting more one-shot answers. */}
-                  <Show when={hasGrants()}>
-                    <button
-                      class="is-grants"
-                      aria-expanded={showGrants()}
-                      onClick={() => {
-                        armStanding(null);
-                        setShowGrants((open) => !open);
-                        if (showGrants()) revealGrants();
-                      }}
-                    >
-                      <span>
-                        {showGrants() ? "Hide standing grants" : "Remember this decision…"}
-                      </span>
-                      <Icon name={showGrants() ? "chevron-up" : "chevron-down"} />
-                    </button>
-                  </Show>
-                  <button class="is-reject" onClick={() => props.onDecision(request, null)}>
-                    Dismiss
-                  </button>
                 </div>
               </div>
               );
@@ -1367,6 +1425,10 @@ export function AgentView(props: AgentViewProps) {
           rows="1"
           value={draft()}
           placeholder="Message… - / for commands"
+          aria-label="Message to the coding agent"
+          onCompositionStart={() => { composing = true; }}
+          onCompositionEnd={() => { composing = false; }}
+          onBlur={() => { composing = false; }}
           onInput={(event) => {
             setDraft(event.currentTarget.value);
             // Auto-grow up to the CSS max-height, shrink back on delete.
@@ -1378,7 +1440,7 @@ export function AgentView(props: AgentViewProps) {
             // newline and sending stays on the button. Hardware keyboards
             // (iPad, desktop dev) keep Enter-to-send / Shift+Enter-newline.
             const touch = window.matchMedia("(pointer: coarse)").matches;
-            if (event.key === "Enter" && !event.shiftKey && !touch) {
+            if (event.key === "Enter" && !event.shiftKey && !touch && !event.isComposing && !composing && event.keyCode !== 229) {
               event.preventDefault();
               void submit();
             }

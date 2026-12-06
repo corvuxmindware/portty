@@ -295,6 +295,11 @@ mod windows_security {
     fn token_user_sid(token: OwnedHandle) -> std::io::Result<Vec<u8>> {
         let mut needed = 0u32;
         // First call obtains the required variable-size TOKEN_USER buffer.
+        // SAFETY: `token.0` is a live owned token handle and `needed` is an
+        // initialized u32 out-slot; with a null buffer the API only writes
+        // the required byte count. Its error return is expected (buffer too
+        // small) and intentionally ignored - `needed == 0` below is the
+        // failure test.
         unsafe {
             GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed);
         }
@@ -327,6 +332,9 @@ mod windows_security {
         // SAFETY: a successful TokenUser query initializes TOKEN_USER and its
         // SID pointer into the same live, correctly aligned allocation.
         let sid = unsafe { (*(buffer.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        // SAFETY: `sid` points into the live, initialized TOKEN_USER buffer
+        // written by the successful query above; GetLengthSid only reads the
+        // SID header from it.
         let sid_len = unsafe { GetLengthSid(sid) } as usize;
         if sid_len == 0 {
             return Err(std::io::Error::last_os_error());

@@ -39,6 +39,7 @@ import {
   biometricAvailability,
   getBiometricPref,
   mustGate,
+  platformEnforcesLock,
   promptBiometric,
 } from "./lib/biometric";
 import { systemUi } from "./lib/systemUi";
@@ -75,6 +76,10 @@ export const BiometricGate: ParentComponent = (props) => {
    * next background→foreground return walked straight back into the app.
    */
   const enforcementActive = async (): Promise<boolean> => {
+    // Desktop dev and an explicitly opted-in debug iOS simulator pass through.
+    // Native IPC failures still report enforcement, so a broken check cannot
+    // silently unlock a phone.
+    if (!(await platformEnforcesLock())) return false;
     if (!getBiometricPref()) return false;
     return mustGate(await biometricAvailability());
   };

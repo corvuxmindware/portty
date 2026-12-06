@@ -299,9 +299,11 @@ body::before {
 /* ── App bar (shared by every screen) ──────────────────────────────── */
 .portty-header {
   display: flex;
+  flex-wrap: wrap;
+  flex-shrink: 0;
   align-items: center;
-  gap: 0.625rem;
-  padding: 0.7rem 1rem;
+  gap: 10px;
+  padding: 10px 16px;
   background: linear-gradient(180deg, rgba(22, 22, 26, 0.85), rgba(10, 10, 12, 0.7));
   backdrop-filter: blur(14px) saturate(1.4);
   -webkit-backdrop-filter: blur(14px) saturate(1.4);
@@ -314,6 +316,19 @@ body::before {
   align-items: center;
   gap: 0.375rem;
   margin-left: auto;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.portty-terminal-header .portty-header-title {
+  min-width: 0;
+  flex: 1 1 calc(100% - 80px);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.portty-terminal-header .portty-header-actions {
+  flex: 1 1 100%;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(48px, 1fr));
 }
 
 /* Terminal overflow sheet: the actions that left the toolbar so the session
@@ -643,6 +658,7 @@ body::before {
 
 .portty-session-card {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem;
   min-height: 3.5rem;
@@ -660,6 +676,31 @@ body::before {
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
+.portty-session-open {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex: 1 1 160px;
+  min-width: 0;
+  min-height: 48px;
+  text-align: left;
+  color: inherit;
+  border-radius: var(--radius-sm);
+}
+.portty-session-open .portty-session-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.portty-session-confirm {
+  flex: 1 1 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border-strong);
+}
+.portty-session-confirm p { grid-column: 1 / -1; margin: 0; font-size: 0.875rem; line-height: 1.5; }
+.portty-session-confirm .portty-session-confirm-end { color: var(--red-100); border-color: var(--red); }
 /* Waiting on YOUR approval, carried by the whole card rather than an 8px dot.
    A 0.5rem dot on a 372x70 card is easy to scroll straight past, and this is the
    one session state where missing it means an agent sits blocked. Amber outranks
@@ -759,6 +800,7 @@ body::before {
   box-shadow: 0 0 8px rgba(251, 191, 36, 0.55);
 }
 .portty-session-actions {
+  margin-left: auto;
   flex: 0 0 auto;
   display: flex;
   gap: 0.35rem;
@@ -767,8 +809,8 @@ body::before {
   position: relative;
   display: grid;
   place-items: center;
-  width: 2.75rem;
-  height: 2.75rem;
+  width: 48px;
+  min-height: 48px;
   border-radius: 0.55rem;
   background: var(--surface-3);
   color: var(--text-2);
@@ -815,7 +857,7 @@ body::before {
 .portty-reconnect-toast {
   position: fixed;
   z-index: 50;
-  top: calc(env(safe-area-inset-top) + 3.5rem);
+  top: calc(var(--portty-header-bottom, calc(env(safe-area-inset-top, 0px) + 3.5rem)) + 6px);
   left: 50%;
   transform: translateX(-50%);
   /* Sized to its text, not to the half-screen that `left: 50%` leaves it - that
@@ -835,7 +877,7 @@ body::before {
 /* Status mirror on non-home screens: neutral, and below the reconnect toast
    slot so the two never overlap. */
 .portty-status-toast {
-  top: calc(env(safe-area-inset-top) + 5.6rem);
+  top: calc(var(--portty-header-bottom, calc(env(safe-area-inset-top, 0px) + 3.5rem)) + 2.1rem);
   max-width: min(85vw, 26rem);
   border-color: var(--border-strong);
   color: var(--text-1);
@@ -850,7 +892,7 @@ body::before {
 .portty-link-banner {
   position: fixed;
   z-index: 50;
-  top: calc(env(safe-area-inset-top) + 3.5rem);
+  top: calc(var(--portty-header-bottom, calc(env(safe-area-inset-top, 0px) + 3.5rem)) + 6px);
   left: 50%;
   transform: translateX(-50%);
   display: flex;
@@ -897,25 +939,32 @@ body::before {
   }
 }
 
-/* ── Agent header controls ─────────────────────────────────────────────
-   These sat at three different heights - 44px buttons beside a 22px badge whose
-   height was whatever its padding happened to produce - spaced with the header's
-   own gap, so the cluster read as unrelated items drifting toward the edge.
-
-   One shared height for everything interactive, one tighter gap, one group. The
-   height is a touch under the 44pt floor because these are secondary controls
-   inside a padded header, which keeps their effective target well above it while
-   letting the title breathe on a narrow phone. */
+/* Agent identity and actions get separate rows on phones. Every action has
+   its own 48px hit region; surrounding padding is not counted as a target. */
 .portty-agent-header {
   /* On the HEADER, not the cluster: the back button lives outside the cluster
      and must share the height, or the row is 44px on the left and 38px on the
      right - the same misalignment one step over. */
-  --header-ctl-h: 2.4rem;
+  --header-ctl-h: 48px;
 }
+.portty-agent-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.portty-agent-identity .portty-header-title { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.portty-agent-host { color: var(--text-2); font-size: 0.8rem; overflow-wrap: anywhere; }
+/* The terminal header names the computer the shell runs on, the same way the
+   agent header does. The identity column takes the title's old place in the row;
+   the title inside it sizes to its text. */
+.portty-terminal-header .portty-agent-identity { flex: 1 1 calc(100% - 80px); }
+.portty-terminal-header .portty-agent-identity .portty-header-title { flex: 0 0 auto; }
 .portty-agent-header .portty-icon-btn {
   min-width: var(--header-ctl-h);
   height: var(--header-ctl-h);
-  padding: 0 0.55rem;
+  padding: 0;
 }
 .portty-agent-header .portty-icon-btn .portty-icon {
   width: 1.1rem;
@@ -924,15 +973,18 @@ body::before {
 .portty-agent-header-actions {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: 8px;
   /* Own the right edge regardless of how short the title is. */
   margin-left: auto;
-  flex: 0 0 auto;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  min-width: 0;
 }
+.portty-agent-header-actions .portty-policy-badge { margin-right: auto; }
 /* A text button, not an icon one - give it real horizontal padding instead of
    inheriting a square's. */
 .portty-agent-stop {
-  padding: 0 0.75rem;
+  padding: 0 12px;
   font-size: 0.82rem;
   font-weight: 600;
 }
@@ -1308,9 +1360,8 @@ body::before {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  /* 2.75rem ≈ Apple's 44pt touch-target floor. */
-  min-width: 2.75rem;
-  height: 2.75rem;
+  min-width: 48px;
+  min-height: 48px;
   padding: 0 0.5rem;
   border-radius: var(--radius-sm);
   background: var(--surface-2);
@@ -1555,6 +1606,7 @@ body::before {
   font-size: 0.82rem;
 }
 .portty-btn-primary {
+  min-height: 48px;
   width: 100%;
   padding: 0.75rem;
   border-radius: var(--radius-md);
@@ -1577,6 +1629,7 @@ body::before {
   filter: brightness(0.96);
 }
 .portty-btn-ghost {
+  min-height: 48px;
   flex: 1 1 auto;
   padding: 0.6rem;
   border-radius: var(--radius-md);
@@ -1768,7 +1821,7 @@ body::before {
 .portty-cmdbar-input {
   flex: 1 1 auto;
   min-width: 0; /* let it shrink inside the flex row instead of pushing Send off */
-  height: 2.4rem;
+  height: 48px;
   padding: 0 0.7rem;
   border-radius: var(--radius-sm);
   background: var(--surface-2);
@@ -1794,8 +1847,8 @@ body::before {
   display: grid;
   place-items: center;
   flex: 0 0 auto;
-  width: 2.4rem;
-  height: 2.4rem;
+  width: 48px;
+  height: 48px;
   border-radius: var(--radius-sm);
   background: linear-gradient(180deg, var(--lime-bright), var(--lime-deep));
   border: 1px solid transparent;
@@ -1832,17 +1885,16 @@ body::before {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
-/* Primary row: NEVER scrolls. Keys share the width equally, so the row fits on
-   any phone by construction - the old `overflow-x: auto` row hid its whole tail
-   (every arrow included) behind an invisible scroll. */
+/* Two rows preserve both axes of the touch target. Wide screens use one row;
+   no common key is hidden behind horizontal scrolling. */
 .portty-keybar {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(48px, 1fr));
   gap: 0.25rem;
   padding: 0.25rem 0.25rem 0;
 }
 .portty-keybar > .portty-key {
-  flex: 1 1 0;
-  min-width: 0; /* allow the shrink; the 2.75rem HEIGHT keeps the tap target */
+  min-width: 48px;
   /* Side padding would fight the flex share on a narrow phone and clip labels
      before the box actually runs out of room. */
   padding: 0 0.15rem;
@@ -1853,7 +1905,8 @@ body::before {
    hidden tail. Capped so it can never push the terminal off-screen; past the cap
    it scrolls rather than growing. */
 .portty-keypanel {
-  max-height: 42vh;
+  max-height: 32vh;
+  max-height: min(32dvh, 16rem);
   overflow-y: auto;
   padding: 0.4rem 0.25rem;
   border-bottom: 1px solid var(--border);
@@ -1880,7 +1933,7 @@ body::before {
 }
 .portty-keypanel-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(2.75rem, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(48px, 1fr));
   gap: 0.25rem;
 }
 /* Labelled actions need room for the word; let them span two cells. */
@@ -1892,8 +1945,8 @@ body::before {
   display: grid;
   place-items: center;
   flex: 0 0 auto;
-  min-width: 2.75rem;
-  height: 2.75rem;
+  min-width: 48px;
+  min-height: 48px;
   padding: 0 0.6rem;
   border-radius: var(--radius-sm);
   background: linear-gradient(180deg, var(--surface-3), var(--surface-2));
@@ -2043,8 +2096,8 @@ body::before {
   /* Deliberately smaller than the controls - it is a brand mark, not a button -
      but close enough to sit on the same optical line rather than reading as a
      third size in the row. */
-  width: 2rem;
-  height: 2rem;
+  width: 32px;
+  height: 32px;
   border-radius: 0.55rem;
   font-size: 0.66rem;
 }
@@ -2555,14 +2608,14 @@ body::before {
    sits OUTSIDE the feed scroller so an arriving approval can never hide
    below the fold while the user reads back. */
 .portty-agent-permission-layer {
-  flex: 0 0 auto;
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
-  /* dvh, and a px floor: 45% of an SE in landscape is not enough to hold a
-     decision row, and a card whose buttons do not fit is not a decision. */
-  max-height: max(45dvh, 19rem);
-  padding: 0.6rem 0.8rem 0.2rem;
+  gap: 8px;
+  /* Focused review takes the remaining screen; only its detail body scrolls. */
+  max-height: none;
+  padding: 8px 12px 4px;
   border-top: 1px solid var(--border);
   background: rgba(11, 11, 13, 0.96);
   overscroll-behavior: contain;
@@ -2573,11 +2626,11 @@ body::before {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  flex: 1 1 auto;
   /* Never taller than the layer that bounds it. */
   max-height: 100%;
 }
-/* Detail scrolls. The fade is the only thing that says so - a hard cut through
-   a line of a command reads as a rendering fault, not as "there is more". */
+/* One scrolling detail region retains the entire command and its warnings. */
 .portty-agent-permission-body {
   /* Sizes to its content, and SHRINKS when the card would otherwise outgrow the
      layer - deliberately not min-height, which cannot be shrunk and so made the
@@ -2586,21 +2639,39 @@ body::before {
      Shrinking here is what keeps the pinned row pinned: the detail gives up
      height, the decision never does. A short request stays fully visible and
      un-faded; a long one scrolls. */
-  flex: 0 1 auto;
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.25rem), transparent);
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.25rem), transparent);
+  scrollbar-width: thin;
 }
-/* Nothing to scroll: drop the fade so a short card is not dimmed for no reason.
-   :has() is unavailable on the iOS 14 target, so this rides the same explicit
-   attribute pattern the risk styling uses. */
-.portty-agent-permission-body[data-scroll="none"] {
-  mask-image: none;
-  -webkit-mask-image: none;
+.portty-agent-screen--reviewing .portty-agent-feed,
+.portty-agent-screen--has-permission .portty-agent-composer { display: none; }
+.portty-agent-permission-layer--compact { flex: 0 0 auto; height: 50vh; height: 50dvh; max-height: 50vh; max-height: 50dvh; }
+.portty-approval-context-toggle {
+  flex: none;
+  min-height: 48px;
+  padding: 8px 12px;
+  text-align: right;
+  color: var(--text-2);
+  font-size: 0.875rem;
 }
+.portty-agent-permission-head { flex-shrink: 0; }
+.portty-agent-screen--has-permission .portty-agent-permission-session { display: none; }
+.portty-agent-screen--panel-open .portty-agent-feed,
+.portty-agent-screen--panel-open .portty-agent-composer,
+.portty-agent-screen--panel-open .portty-agent-permission-layer,
+.portty-terminal--transfer .portty-cmdbar,
+.portty-terminal--transfer .portty-keybar-wrap { display: none; }
+.portty-agent-screen--panel-open .portty-policy-panel,
+.portty-agent-screen--panel-open .portty-agent-settings {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+.portty-terminal--transfer .portty-transfer-sheet { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
 /* Pinned. This row is the entire point of the interrupt; it does not scroll,
    it does not shrink, and it is never the part that falls off the bottom. */
 .portty-agent-permission-actions {
@@ -2630,12 +2701,14 @@ body::before {
    single thing that can introduce it. A routine card is the same neutral
    surface as everything else in the feed. ─────────────────────────────── */
 .portty-agent-avatar--attention {
+  width: 28px;
+  height: 28px;
   background: var(--surface-3);
   color: var(--text-2);
   border: 1px solid var(--border-strong);
 }
 .portty-agent-permission {
-  padding: 0.85rem;
+  padding: 12px;
 }
 .portty-agent-permission[data-risk] {
   border-color: rgb(var(--red-rgb) / 0.5);
@@ -2660,7 +2733,7 @@ body::before {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.35rem 0.5rem;
+  gap: 8px;
   min-width: 0;
 }
 .portty-agent-permission-head > strong {
@@ -2745,19 +2818,18 @@ body::before {
 .portty-agent-permission-detail {
   margin: 0.5rem 0 0;
   padding: 0.5rem 0.6rem;
-  max-height: 9rem;
-  overflow: auto;
   border-radius: 0.5rem;
   border: 1px solid var(--border);
   background: rgba(0, 0, 0, 0.35);
   color: var(--text-2);
   font-family: var(--mono);
-  font-size: 0.72rem;
+  font-size: 0.875rem;
   line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-word;
 }
 .portty-agent-permission-actions,
+.portty-agent-permission-secondary,
 .portty-agent-permission-grants {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2770,8 +2842,11 @@ body::before {
   margin-bottom: 0.35rem;
 }
 .portty-agent-permission-actions button,
+.portty-agent-permission-secondary button,
 .portty-agent-permission-grants button {
-  min-height: 2.75rem;
+  min-height: 48px;
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
   border-radius: 0.7rem;
   border: 1px solid var(--border);
   background: var(--surface-2);
@@ -2801,6 +2876,14 @@ body::before {
 .portty-agent-permission[data-risk] .portty-agent-permission-actions button.is-allow {
   border-color: rgb(var(--red-rgb) / 0.6);
   color: var(--red-300);
+}
+/* "The coding agent on <computer> wants to ..." - the first line of the card. */
+.portty-agent-permission-where {
+  margin: 0 0 0.35rem;
+  color: var(--text-2);
+  font-size: 0.78rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 /* Credential-shaped path: raised regardless of tier, so it has to look
    different from routine approvals. RED, not amber - it used to share amber
@@ -2960,8 +3043,7 @@ body::before {
 /* Disclosure for the grants that outlive this decision. Deliberately plain -
    it is a way IN to a consequential choice, not a choice itself, so it must not
    compete with Allow and Reject above it. */
-.portty-agent-permission-actions button.is-grants {
-  grid-column: 1 / -1;
+.portty-agent-permission-secondary button.is-grants {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2971,7 +3053,7 @@ body::before {
   color: var(--text-3);
   font-size: 0.74rem;
 }
-.portty-agent-permission-actions button.is-grants .portty-icon {
+.portty-agent-permission-secondary button.is-grants .portty-icon {
   flex: none;
   width: 0.9rem;
   height: 0.9rem;
@@ -3073,7 +3155,7 @@ body::before {
   position: relative;
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 2.7rem;
+  grid-template-columns: minmax(0, 1fr) 48px;
   align-items: end;
   gap: 0.55rem;
   padding: 0.7rem 0.8rem calc(0.7rem + env(safe-area-inset-bottom, 0px));
@@ -3156,7 +3238,7 @@ body::before {
   overflow: hidden;
 }
 .portty-agent-composer textarea {
-  min-height: 2.7rem;
+  min-height: 48px;
   max-height: 8rem;
   resize: none;
   padding: 0.72rem 0.8rem;
@@ -3165,7 +3247,7 @@ body::before {
   background: #111214;
   color: var(--text-1);
   font-family: inherit;
-  font-size: 0.86rem;
+  font-size: 1rem;
   line-height: 1.35;
 }
 .portty-agent-composer textarea:focus {
@@ -3176,8 +3258,8 @@ body::before {
 .portty-agent-composer button {
   display: grid;
   place-items: center;
-  width: 2.75rem;
-  height: 2.75rem;
+  width: 48px;
+  height: 48px;
   border: none;
   border-radius: 0.82rem;
   background: linear-gradient(180deg, var(--lime-bright), var(--lime-deep));
@@ -3222,6 +3304,19 @@ body::before {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.45rem;
   margin-top: 0.5rem;
+}
+/* Says which computer a new terminal or agent starts on. Spans the provider grid. */
+.portty-dir-where {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.78rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.portty-dir-where strong {
+  color: var(--text-1);
+  font-weight: 650;
 }
 .portty-agent-picker button {
   display: flex;
@@ -3305,7 +3400,7 @@ body::before {
 }
 .portty-agent-picker .portty-dir-root {
   flex: 1;
-  min-height: 2rem;
+  min-height: 48px;
   padding: 0 0.5rem;
   border: none;
   border-radius: 0.4rem;
@@ -3336,12 +3431,12 @@ body::before {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 2.25rem;
-  min-height: 2.25rem;
+  width: 48px;
+  min-height: 48px;
   margin-inline-start: auto;
   /* Negative inline padding pull-in: the row is tight, and the icon should sit at
      its edge without widening the row. */
-  margin-inline-end: -0.25rem;
+  margin-inline-end: 0;
   padding: 0;
   border: none;
   border-radius: 0.5rem;
@@ -3526,4 +3621,44 @@ body::before {
 }
 .portty-dir-actions button {
   flex: 1 1 0;
+}
+
+/* Touch regions grow without making enlarged icon buttons consume a whole
+   phone row. Labels may wrap; essential actions never rely on hover. */
+button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+  outline: 2px solid var(--lime-bright);
+  outline-offset: 3px;
+}
+.portty-host-select,
+.portty-host-menu button,
+.portty-add-host-btn,
+.portty-term-menu button,
+.portty-transfer-sheet input[type="text"],
+.portty-transfer-sheet .portty-btn-ghost,
+.portty-transfer-outside,
+.portty-forget-all-btn,
+.portty-input,
+button.portty-link,
+.portty-agent-auth button,
+.portty-agent-settings select,
+.portty-policy-panel select,
+.portty-agent-picker .portty-dir-entry,
+.portty-select-bar button {
+  min-height: 48px;
+}
+.portty-scroll-ctl .portty-icon-btn,
+.portty-host-row-btn,
+.portty-sheet-close { min-width: 48px; min-height: 48px; }
+.portty-policy-panel { flex: 0 1 auto; min-height: 0; max-height: 55vh; max-height: 55dvh; overflow-y: auto; }
+.portty-agent-permission-session { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.portty-agent-permission-scope { text-transform: none; font-family: inherit; font-size: 0.8rem; letter-spacing: normal; }
+.portty-agent-tool-output summary { flex-wrap: wrap; min-width: 0; }
+.portty-agent-tool-output summary small { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+
+@media (min-width: 600px) {
+  .portty-keybar { grid-template-columns: repeat(10, minmax(48px, 1fr)); }
+  .portty-terminal-header .portty-header-title { flex: 1 1 0; }
+  .portty-terminal-header .portty-agent-identity { flex: 1 1 0; }
+  .portty-terminal-header .portty-header-actions { flex: 0 1 auto; }
+  .portty-agent-header-actions { flex: 0 1 auto; }
 }

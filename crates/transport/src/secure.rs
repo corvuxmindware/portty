@@ -267,6 +267,21 @@ mod windows {
 
     impl CurrentUser {
         fn open() -> Result<Self> {
+            // SAFETY: token ownership, two-call size query, and buffer contract:
+            // - `GetCurrentProcess()` returns a pseudo-handle that is always
+            //   valid in this process and must NOT be closed; the OWNED token
+            //   handle OpenProcessToken writes into `token` (initialized null)
+            //   is closed exactly once - on the two early-error paths right
+            //   below, and otherwise by `Drop for CurrentUser`.
+            // - The first GetTokenInformation call passes a null buffer and
+            //   length 0, so the API only writes the required byte count into
+            //   the initialized `required`; failing with
+            //   ERROR_INSUFFICIENT_BUFFER is the expected size query.
+            // - The second call receives `token_info`, sized
+            //   `words * size_of::<usize>() >= required` bytes and aligned to
+            //   usize - the pointer alignment TOKEN_USER requires - so the
+            //   API writes only within a large-enough, correctly aligned
+            //   buffer that outlives the call inside Self.
             unsafe {
                 let mut token = std::ptr::null_mut();
                 if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -302,12 +317,20 @@ mod windows {
         }
 
         fn sid(&self) -> PSID {
+            // SAFETY: the buffer holds a TOKEN_USER written by the successful
+            // GetTokenInformation in `open`, is at least as large and as
+            // aligned as that type needs, and is still owned by `self`, so
+            // the deref is in-bounds and the returned PSID points into memory
+            // that outlives the borrow.
             unsafe { (*(self.token_info.as_ptr().cast::<TOKEN_USER>())).User.Sid }
         }
     }
 
     impl Drop for CurrentUser {
         fn drop(&mut self) {
+            // SAFETY: `self.token` is the owned handle from `open` (or one of
+            // its early-error paths already closed it inline and never
+            // constructed Self), so this is the single, final close.
             unsafe {
                 CloseHandle(self.token);
             }
@@ -319,6 +342,10 @@ mod windows {
     impl Drop for LocalAcl {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: a non-null `self.0` is an ACL allocated by
+                // SetEntriesInAclW that this wrapper owns; LocalFree releases
+                // it exactly once, and the null check keeps a failed
+                // SetEntriesInAclW from freeing garbage.
                 unsafe {
                     LocalFree(self.0.cast::<c_void>() as HLOCAL);
                 }
@@ -383,12 +410,21 @@ mod windows {
             Trustee: trustee,
         };
         let mut acl = LocalAcl(std::ptr::null_mut());
+        // SAFETY: `&access` points at one initialized EXPLICIT_ACCESS_W whose
+        // ptstrName PSID points into the still-live `user` buffer; `acl.0` is
+        // null before the call, so a failed call leaves LocalAcl::drop with
+        // nothing to free, and on success the API writes an owned *mut ACL
+        // into it that only LocalAcl::drop releases.
         unsafe {
             win32_result(SetEntriesInAclW(1, &access, std::ptr::null(), &mut acl.0))?;
         }
 
         let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
         wide_path.push(0);
+        // SAFETY: `wide_path` is a NUL-terminated UTF-16 path that outlives
+        // the call; `acl.0` is the valid ACL SetEntriesInAclW produced (the
+        // API copies it, ownership stays with LocalAcl); every other pointer
+        // argument is null, which is that API's "not provided" contract.
         unsafe {
             win32_result(SetNamedSecurityInfoW(
                 wide_path.as_mut_ptr(),
@@ -414,6 +450,11 @@ mod windows {
         let mut owner: PSID = std::ptr::null_mut();
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut descriptor = std::ptr::null_mut();
+        // SAFETY: `wide_path` is NUL-terminated and outlives the call; all
+        // out-pointers are initialized null, and on success the descriptor
+        // the API allocates is owned by `LocalDescriptor` (freed once) while
+        // `owner`/`dacl` point INTO that descriptor - they must not be freed
+        // separately and are only used while it is alive below.
         unsafe {
             win32_result(GetNamedSecurityInfoW(
                 wide_path.as_ptr(),
@@ -434,12 +475,19 @@ mod windows {
 
         let mut count = 0;
         let mut entries: *mut EXPLICIT_ACCESS_W = std::ptr::null_mut();
+        // SAFETY: `dacl` points into the still-live `descriptor`; `count` and
+        // `entries` are initialized, and on success the entry array the API
+        // allocates is owned by `LocalEntries` and freed exactly once.
         unsafe {
             win32_result(GetExplicitEntriesFromAclW(dacl, &mut count, &mut entries))?;
         }
         let entries = LocalEntries(entries);
         let matches = count == 1
             && !entries.0.is_null()
+            // SAFETY: count == 1 was checked, so the API-allocated array holds
+            // one EXPLICIT_ACCESS_W; both PSIDs (`owner` into the live
+            // descriptor, the trustee's into the live entry) are valid for the
+            // EqualSid read, which compares bytes only.
             && unsafe {
                 let entry = &*entries.0;
                 entry.Trustee.TrusteeForm == TRUSTEE_IS_SID
@@ -456,6 +504,10 @@ mod windows {
     impl Drop for LocalDescriptor {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: a non-null `self.0` is the descriptor
+                // GetNamedSecurityInfoW allocated and this wrapper owns;
+                // LocalFree releases it (and everything allocated inside it)
+                // exactly once.
                 unsafe { LocalFree(self.0 as HLOCAL) };
             }
         }
@@ -468,6 +520,9 @@ mod windows {
     impl Drop for LocalEntries {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: a non-null `self.0` is the entry array
+                // GetExplicitEntriesFromAclW allocated and this wrapper owns;
+                // LocalFree releases it exactly once.
                 unsafe { LocalFree(self.0.cast::<c_void>() as HLOCAL) };
             }
         }

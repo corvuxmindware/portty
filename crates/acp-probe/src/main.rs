@@ -33,6 +33,9 @@
 //! "No session/request_permission observed", that almost always means the agent
 //! needed auth it didn't have, or auto-approved without asking.
 
+// Unsafe-free by design; `forbid` so it stays that way (CARGOLINT-003).
+#![forbid(unsafe_code)]
+
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;

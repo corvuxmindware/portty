@@ -19,6 +19,46 @@ interface DevicePreset {
 
 const states: PreviewState[] = [
   {
+    id: "agent-permission-context",
+    group: "Agent",
+    name: "Approval with conversation context",
+    description: "Show conversation temporarily restores the feed while the pending approval stays visible. Expand approval review returns to the focused decision.",
+    icon: "approval",
+    sources: ["AgentView.tsx", "styles.css"],
+  },
+  {
+    id: "home-session-end-confirm",
+    group: "Home",
+    name: "End-session confirmation",
+    description: "A readable confirmation explains which session will stop on the computer. Keep session cancels without ending it.",
+    icon: "terminal",
+    sources: ["App.tsx", "styles.css"],
+  },
+  {
+    id: "terminal-draft",
+    group: "Terminal",
+    name: "Unsent terminal command",
+    description: "A local command draft, retained when leaving and reopening this exact host/session during the current connection.",
+    icon: "terminal",
+    sources: ["App.tsx", "CommandBar.tsx", "lib/sessionDrafts.ts"],
+  },
+  {
+    id: "agent-draft",
+    group: "Agent",
+    name: "Unsent agent message",
+    description: "A multiline local message draft. The real composer retains this text when returning to the same conversation.",
+    icon: "agent",
+    sources: ["AgentView.tsx", "lib/sessionDrafts.ts"],
+  },
+  {
+    id: "pair-invalid",
+    group: "Pairing",
+    name: "Incomplete setup code",
+    description: "An invalid pasted setup code gets a visible explanation linked to the field, while Pair stays disabled.",
+    icon: "pair",
+    sources: ["App.tsx"],
+  },
+  {
     id: "home-connected",
     group: "Home",
     name: "Connected home",
@@ -55,9 +95,9 @@ const states: PreviewState[] = [
     group: "Home",
     name: "First run · no saved host",
     description:
-      "Nothing is paired yet, so Home says where the computer program comes from: the install command for Windows, macOS or Linux with a Copy button, the pairing steps, and a link to the setup guide. Pairing stays the primary action below.",
+      "Nothing is paired yet, so Home says what Portty is and where it runs: on the user's own computer, never on this device. It gives the four pairing steps and a link to the setup guide, and shows no install commands. Pairing stays the primary action below.",
     icon: "home",
-    sources: ["App.tsx:3689", "SetupHelp.tsx:77", "SetupHelp.css:11", "lib/setupHelp.ts:26"],
+    sources: ["App.tsx:3689", "SetupHelp.tsx:22", "SetupHelp.css:11"],
   },
   {
     id: "home-agent-picker",
@@ -185,7 +225,7 @@ const states: PreviewState[] = [
     id: "terminal-fit",
     group: "Terminal",
     name: "Shell · fit to phone",
-    description: "The real xterm view, transfer and stream controls, local command composer, and current ten-key accessory row.",
+    description: "The real xterm view, transfer and stream controls, local command composer, and ten common keys in a touch-sized grid.",
     icon: "terminal",
     sources: ["App.tsx:2511", "KeyBar.tsx:198", "CommandBar.tsx:45", "styles.css:1037"],
   },
@@ -485,7 +525,9 @@ const canvas = must<HTMLElement>("preview-canvas");
 const tokenControls = must<HTMLElement>("token-controls");
 const search = must<HTMLInputElement>("state-search");
 
-let selected = states.find((item) => item.id === location.hash.slice(1)) ?? states[0];
+let selected = states.find((item) => item.id === location.hash.slice(1))
+  ?? states.find((item) => item.id === "home-connected")
+  ?? states[0];
 let deviceKey = deviceSelect.value;
 let fitZoom = true;
 let zoom = 0.72;

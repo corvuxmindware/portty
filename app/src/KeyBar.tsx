@@ -14,10 +14,8 @@ import { Icon, type IconName } from "./Icon";
  * `overflow-x: auto` with the scrollbar hidden, so ~13 of 21 keys - including
  * every arrow - sat off-screen with nothing indicating they existed.
  *
- *  - The PRIMARY row is what you reach for constantly, and it never scrolls:
- *    the keys share the width with `flex: 1 1 0`, so the row fits by
- *    construction on any phone rather than by pixel arithmetic that breaks on
- *    the next screen size. Height stays a full tap target; only width flexes.
+ *  - The PRIMARY grid keeps every common key visible in two rows on phones.
+ *    Both axes keep a 48px touch target; wide screens can use a single row.
  *  - The PANEL (⋯) is a wrapping grid holding everything else, all visible at
  *    once. It stays open until dismissed, so you can tap several keys in a row.
  *

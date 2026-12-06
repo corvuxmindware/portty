@@ -293,16 +293,29 @@ impl ActiveDevices {
             Ok(bytes) => {
                 // fsync before rename (like the token store): without it a
                 // crash could leave the mirror stale/torn behind the rename.
-                let tmp = self.path.with_extension("dat.tmp");
-                let write = || -> std::io::Result<()> {
+                // The whole write (create + write + fsync + rename) runs on
+                // the blocking pool: persist fires on every phone
+                // connect/disconnect, and an inline fsync would pin this
+                // runtime worker - the same rule file_transfer.rs applies to
+                // its parent-dir sync. The persist_lock above still
+                // serializes writers (ASYNCBLOCK-003).
+                let tmp = self.path.clone().with_extension("dat.tmp");
+                let target = self.path.clone();
+                let write = move || -> std::io::Result<()> {
                     use std::io::Write;
                     let mut f = std::fs::File::create(&tmp)?;
                     f.write_all(&bytes)?;
                     f.sync_all()?;
-                    std::fs::rename(&tmp, &self.path)
+                    std::fs::rename(&tmp, &target)
                 };
-                if let Err(e) = write() {
-                    tracing::warn!(error = %e, "active-state: persist failed");
+                match tokio::task::spawn_blocking(write).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "active-state: persist failed");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "active-state: persist task failed");
+                    }
                 }
             }
             Err(e) => tracing::warn!(error = %e, "active-state: serialize failed"),
