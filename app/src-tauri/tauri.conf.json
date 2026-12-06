@@ -33,7 +33,7 @@
     "longDescription": "Portty puts a computer's terminal sessions on your phone over a secure peer-to-peer channel - pair once, then watch and control your shells from anywhere.",
     "icon": ["icons/icon.png"],
     "iOS": {
-      "bundleVersion": "1.30",
+      "bundleVersion": "1.32",
       "developmentTeam": "YOURTEAMID"
     },
     "android": {

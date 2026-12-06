@@ -1467,6 +1467,59 @@ async fn take_owned_upload(
     }
 }
 
+/// Abort an in-flight download whose temp file can no longer be trusted (write
+/// failure, failed restart reset, unreadable for verification): close the
+/// handle, delete the temp file, tell the host to stop streaming, and surface
+/// the error to the UI. `transfer` must already be removed from the registry -
+/// its callers own that decision.
+async fn abort_download(
+    app: &tauri::AppHandle,
+    control_tx: &mpsc::Sender<Frame>,
+    id: TransferId,
+    transfer: DownloadTransfer,
+    reason: &str,
+    message: String,
+) {
+    // Close before unlinking: Windows refuses to remove a file that is open.
+    drop(transfer.file);
+    let _ = tokio::fs::remove_file(&transfer.temporary).await;
+    let tx = control_tx.clone();
+    let reason = reason.to_string();
+    tokio::spawn(async move {
+        let _ = tx.send(Frame::FileErr { id, reason }).await;
+    });
+    let _ = app.emit(
+        "portty://transfer-error",
+        TransferErrorPayload { id: id.0, message },
+    );
+}
+
+/// Re-read a finished download's temp file from the start and hash what is
+/// actually on disk, returning `(bytes present, BLAKE3 of those bytes)`.
+///
+/// Defense in depth for the final checksum: the streaming path's hasher and
+/// byte counter only describe what the session loop believes it wrote, but the
+/// FILE is what gets promoted into the user's destination. Verifying the bytes
+/// themselves means stale data from an earlier failed restart, a silently
+/// short write, or a filesystem that lost sync can never be handed over as
+/// "checksum-verified" on the strength of the counters alone.
+async fn verify_download_bytes(file: &mut tokio::fs::File) -> std::io::Result<(u64, [u8; 32])> {
+    file.seek(std::io::SeekFrom::Start(0)).await?;
+    let mut hasher = Hasher::new();
+    // Wider than a chunk on purpose: the re-read should not multiply the
+    // syscall count of the transfer it verifies.
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            return Ok((total, *hasher.finalize().as_bytes()));
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // internal wiring fn; grouping would obscure it
 async fn session_loop(
     mut writer: IrohWriter,
@@ -1829,26 +1882,19 @@ async fn session_loop(
                             // download (remove entry + temp) and tell the host
                             // to stop streaming, instead of erroring per chunk
                             // into a broken file handle forever.
-                            let temp = transfer.temporary.clone();
-                            downloads.remove(&id);
+                            let aborted = downloads.remove(&id);
                             drop(downloads);
-                            let _ = tokio::fs::remove_file(temp).await;
-                            let tx = control_tx.clone();
-                            tokio::spawn(async move {
-                                let _ = tx
-                                    .send(Frame::FileErr {
-                                        id,
-                                        reason: "phone could not save the download".into(),
-                                    })
-                                    .await;
-                            });
-                            let _ = app.emit(
-                                "portty://transfer-error",
-                                TransferErrorPayload {
-                                    id: id.0,
-                                    message: format!("could not save download: {error}"),
-                                },
-                            );
+                            if let Some(transfer) = aborted {
+                                abort_download(
+                                    &app,
+                                    &control_tx,
+                                    id,
+                                    transfer,
+                                    "phone could not save the download",
+                                    format!("could not save download: {error}"),
+                                )
+                                .await;
+                            }
                             continue;
                         }
                         transfer.hasher.update(&bytes);
@@ -1885,7 +1931,39 @@ async fn session_loop(
                             continue;
                         };
                         let actual = *transfer.hasher.clone().finalize().as_bytes();
-                        if transfer.written != size || actual != checksum {
+                        // The in-memory counters gate the retry decision; the
+                        // final say belongs to the bytes actually on disk. The
+                        // temp file is re-read and re-hashed, so stale data
+                        // from an earlier failed restart, a silently short
+                        // write, or a filesystem that lost sync cannot be
+                        // promoted into the user's destination as
+                        // "checksum-verified" on the strength of the counters
+                        // alone.
+                        let mut verified = transfer.written == size && actual == checksum;
+                        if verified {
+                            match verify_download_bytes(&mut transfer.file).await {
+                                Ok((bytes_on_disk, disk_hash)) => {
+                                    verified = bytes_on_disk == size && disk_hash == checksum;
+                                }
+                                Err(error) => {
+                                    // An unreadable temp file cannot be
+                                    // verified, so it cannot be promoted.
+                                    abort_download(
+                                        &app,
+                                        &control_tx,
+                                        id,
+                                        transfer,
+                                        "phone could not verify the download",
+                                        format!(
+                                            "could not re-read the download to verify it: {error}"
+                                        ),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                            }
+                        }
+                        if !verified {
                             // Retry only this transfer range. A checksum failure
                             // cannot identify a single corrupt chunk, so the
                             // precise failed range is the file's chunk interval.
@@ -1893,34 +1971,45 @@ async fn session_loop(
                             // would otherwise have the phone re-fetch it forever.
                             transfer.restarts = transfer.restarts.saturating_add(1);
                             if transfer.restarts > MAX_DOWNLOAD_RESTARTS {
-                                let temporary = transfer.temporary.clone();
-                                drop(transfer);
-                                let _ = tokio::fs::remove_file(&temporary).await;
-                                let tx = control_tx.clone();
-                                tokio::spawn(async move {
-                                    let _ = tx
-                                        .send(Frame::FileErr {
-                                            id,
-                                            reason: "phone gave up after repeated verification \
-                                                     failures"
-                                                .into(),
-                                        })
-                                        .await;
-                                });
-                                let _ = app.emit(
-                                    "portty://transfer-error",
-                                    TransferErrorPayload {
-                                        id: id.0,
-                                        message: format!(
-                                            "download failed verification {} times - giving up",
-                                            MAX_DOWNLOAD_RESTARTS
-                                        ),
-                                    },
-                                );
+                                abort_download(
+                                    &app,
+                                    &control_tx,
+                                    id,
+                                    transfer,
+                                    "phone gave up after repeated verification failures",
+                                    format!(
+                                        "download failed verification {} times - giving up",
+                                        MAX_DOWNLOAD_RESTARTS
+                                    ),
+                                )
+                                .await;
                                 continue;
                             }
-                            let _ = transfer.file.set_len(0).await;
-                            let _ = transfer.file.seek(std::io::SeekFrom::Start(0)).await;
+                            // A restart must actually reset the temp file.
+                            // `FileDone` gates on the in-memory counters, so a
+                            // swallowed failure here would let the retry write
+                            // over stale bytes - or append after them - and the
+                            // counters alone would then declare the mixed file
+                            // verified. Like a failing write, a failing reset
+                            // is a disk that will not heal mid-transfer: abort.
+                            let reset = match transfer.file.set_len(0).await {
+                                Ok(()) => {
+                                    transfer.file.seek(std::io::SeekFrom::Start(0)).await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            if let Err(error) = reset {
+                                abort_download(
+                                    &app,
+                                    &control_tx,
+                                    id,
+                                    transfer,
+                                    "phone could not restart the download",
+                                    format!("could not reset the download for a retry: {error}"),
+                                )
+                                .await;
+                                continue;
+                            }
                             transfer.next_seq = 0;
                             transfer.written = 0;
                             transfer.hasher = Hasher::new();
@@ -2014,7 +2103,8 @@ async fn session_loop(
                                 control_tx.clone(),
                                 app.clone(),
                                 transfers.clone(),
-                            );
+                            )
+                            .await;
                         }
                     }
                     Frame::FileErr { id, reason } => {
@@ -2935,7 +3025,11 @@ async fn download_file(
         random_hex_suffix()
     ));
     let mut options = tokio::fs::OpenOptions::new();
-    options.create_new(true).write(true);
+    // read+write: `FileDone` re-reads the temp file through this same handle
+    // to verify the bytes that are actually on disk (see `verify_download_bytes`).
+    // Using the handle, not the path, keeps that check immune to the staging
+    // file being swapped out from under its name.
+    options.create_new(true).read(true).write(true);
     #[cfg(unix)]
     {
         // Downloads can be anything the user pulled off a host; keep the staging
@@ -3070,7 +3164,7 @@ async fn upload_file(
         state.transfers.uploads.lock().await.remove(&id);
         return Err("connection closed".into());
     }
-    spawn_upload_range(id, upload, 0, outbound, app, state.transfers.clone());
+    spawn_upload_range(id, upload, 0, outbound, app, state.transfers.clone()).await;
     Ok(id.0)
 }
 
@@ -3078,8 +3172,10 @@ async fn upload_file(
 ///
 /// Bumping the epoch here is what retires any earlier task for the same
 /// transfer: the loop below checks it every chunk, so at most one reader per
-/// upload is ever live no matter how many retries a host asks for.
-fn spawn_upload_range(
+/// upload is ever live no matter how many retries a host asks for. The bump
+/// happens under the uploads lock so it cannot interleave with a failing
+/// task's post-mortem (see `retire_failed_upload`).
+async fn spawn_upload_range(
     id: TransferId,
     upload: UploadTransfer,
     from_seq: u64,
@@ -3087,7 +3183,14 @@ fn spawn_upload_range(
     app: tauri::AppHandle,
     transfers: Arc<ClientTransfers>,
 ) {
-    let epoch = upload.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+    // Claim the next generation UNDER the uploads lock: the failure
+    // post-mortem holds the same lock across its epoch check and cancelled
+    // store, so a superseded task can never mark the fresh generation
+    // cancelled between the check and the store (ATOMICRACE-001).
+    let epoch = {
+        let _uploads = transfers.uploads.lock().await;
+        upload.epoch.fetch_add(1, Ordering::Relaxed) + 1
+    };
     tokio::spawn(async move {
         let result: Result<(), String> = async {
             // The handle opened when the transfer was created - NOT a fresh open
@@ -3156,25 +3259,49 @@ fn spawn_upload_range(
         .await;
         if let Err(message) = result {
             // Superseded tasks return Ok, so reaching here means THIS task was
-            // still the live one when it failed.
-            if upload.epoch.load(Ordering::Relaxed) != epoch {
-                return;
+            // still the live one when it failed; retire_failed_upload
+            // re-checks that atomically with respect to generation bumps and
+            // only then cancels + removes + reports.
+            if retire_failed_upload(&transfers, id, &upload, epoch).await {
+                let _ = app.emit(
+                    "portty://transfer-error",
+                    TransferErrorPayload { id: id.0, message },
+                );
             }
-            upload.cancelled.store(true, Ordering::Relaxed);
-            let mut uploads = transfers.uploads.lock().await;
-            if uploads
-                .get(&id)
-                .is_some_and(|active| Arc::ptr_eq(&active.cancelled, &upload.cancelled))
-            {
-                uploads.remove(&id);
-            }
-            drop(uploads);
-            let _ = app.emit(
-                "portty://transfer-error",
-                TransferErrorPayload { id: id.0, message },
-            );
         }
     });
+}
+
+/// Failure post-mortem for one streaming generation: mark the transfer
+/// cancelled and remove it from the registry, but ONLY while `epoch` is still
+/// the live generation - and atomically with respect to generation bumps.
+///
+/// Both this check-then-act and `spawn_upload_range`'s epoch claim hold the
+/// uploads lock, which is what makes the pair race-free. Without the lock a
+/// `FileRetry` could bump the epoch after the check but before the
+/// `cancelled` store, and the superseded task would then kill the healthy
+/// retry that shares this `UploadTransfer`'s atomics, remove it from the
+/// registry, and surface its own stale error (ATOMICRACE-001). Returns
+/// `true` when this task's failure was the live one, so the caller emits the
+/// error event.
+async fn retire_failed_upload(
+    transfers: &ClientTransfers,
+    id: TransferId,
+    upload: &UploadTransfer,
+    epoch: u64,
+) -> bool {
+    let mut uploads = transfers.uploads.lock().await;
+    if upload.epoch.load(Ordering::Relaxed) != epoch {
+        return false;
+    }
+    upload.cancelled.store(true, Ordering::Relaxed);
+    if uploads
+        .get(&id)
+        .is_some_and(|active| Arc::ptr_eq(&active.cancelled, &upload.cancelled))
+    {
+        uploads.remove(&id);
+    }
+    true
 }
 
 #[tauri::command]
@@ -3559,7 +3686,22 @@ fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
 /// unlock the app.
 #[tauri::command]
 fn biometric_platform_enforced() -> bool {
-    cfg!(mobile)
+    // Only a debug iOS simulator may skip the gate for UI automation. Release
+    // builds and physical phones enforce it regardless of their environment.
+    let bypass = biometric_test_bypass_allowed(
+        cfg!(debug_assertions),
+        cfg!(all(target_os = "ios", target_abi = "sim")),
+        std::env::var("PORTTY_TEST_NO_LOCK").ok().as_deref(),
+    );
+    cfg!(mobile) && !bypass
+}
+
+fn biometric_test_bypass_allowed(
+    debug_build: bool,
+    ios_simulator: bool,
+    launch_value: Option<&str>,
+) -> bool {
+    debug_build && ios_simulator && launch_value == Some("1")
 }
 
 /// What the About screen shows that only the Rust core knows. The app version
@@ -3730,6 +3872,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn biometric_test_bypass_never_applies_to_release_builds() {
+        for ios_simulator in [false, true] {
+            assert!(!biometric_test_bypass_allowed(
+                false,
+                ios_simulator,
+                Some("1")
+            ));
+        }
+    }
+
+    #[test]
+    fn biometric_test_bypass_never_applies_to_physical_devices() {
+        for debug_build in [false, true] {
+            assert!(!biometric_test_bypass_allowed(
+                debug_build,
+                false,
+                Some("1")
+            ));
+        }
+    }
+
+    #[test]
+    fn biometric_test_bypass_requires_explicit_opt_in_on_a_debug_ios_simulator() {
+        assert!(biometric_test_bypass_allowed(true, true, Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
+            assert!(!biometric_test_bypass_allowed(true, true, value));
+        }
+    }
+
+    #[test]
     fn pairing_rejects_handshake_host_that_does_not_match_ticket() {
         let ticket_host = DeviceId([1; 16]);
         let announced_host = DeviceId([2; 16]);
@@ -3786,6 +3958,49 @@ mod tests {
             .await
             .is_err());
         assert_eq!(tokio::fs::read(&target).await.unwrap(), b"keep me");
+    }
+
+    /// RESDISC-001 regression: `FileDone` must verify the bytes actually on
+    /// disk, not just the streaming counters. A temp file holding more (or
+    /// different) bytes than the loop believes it wrote - here a stale tail a
+    /// failed reset could have left behind - must not verify.
+    #[tokio::test]
+    async fn download_verification_reads_the_bytes_actually_on_disk() {
+        // Same open options as a real download staging file: create_new +
+        // read + write, so the handle can re-read what it wrote.
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(dir.path().join(".download.part"))
+            .await
+            .unwrap();
+
+        // What the streaming loop "wrote" and hashed.
+        let good = b"good";
+        file.write_all(good).await.unwrap();
+        let mut counters = Hasher::new();
+        counters.update(good);
+        let counted_hash = *counters.finalize().as_bytes();
+
+        // Clean disk: the re-read agrees with the counters.
+        let (len, hash) = verify_download_bytes(&mut file).await.unwrap();
+        assert_eq!(len, good.len() as u64);
+        assert_eq!(hash, counted_hash);
+
+        // The failure mode: the reset of a previous failed attempt did not
+        // truncate, so stale bytes sit on disk past what the counters saw. The
+        // counters are unchanged - only the disk re-read can catch it.
+        let stale_tail = b"-stale-tail-from-a-failed-restart";
+        file.write_all(stale_tail).await.unwrap();
+        let (len, hash) = verify_download_bytes(&mut file).await.unwrap();
+        assert_eq!(
+            len,
+            good.len() as u64 + stale_tail.len() as u64,
+            "the stale tail is on disk and must be seen"
+        );
+        assert_ne!(hash, counted_hash);
     }
 
     #[test]
@@ -4001,6 +4216,55 @@ mod tests {
         assert_ne!(first, live, "the first stream must stand down");
         assert_ne!(second, live, "the second stream must stand down");
         assert_eq!(third, live, "only the newest retry keeps streaming");
+    }
+
+    /// ATOMICRACE-001 regression: a superseded streaming generation's failure
+    /// post-mortem must not cancel the live retry. The interleaving this
+    /// guards against (epoch check passes, `FileRetry` bumps the generation,
+    /// then the stale task's `cancelled` store lands on the new generation)
+    /// is prevented by holding the uploads lock across both the bump and the
+    /// post-mortem; this test pins the protocol for the bump-first ordering
+    /// that used to race.
+    #[tokio::test]
+    async fn superseded_upload_failure_cannot_cancel_the_live_retry() {
+        let transfers = test_transfers();
+        let upload = UploadTransfer {
+            owner: owner(9),
+            file: test_upload_handle(),
+            remote_path: "/home/user/big.bin".into(),
+            size: 1,
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            epoch: Arc::new(AtomicU64::new(0)),
+            _slot: Arc::new(transfers.slots.clone().try_acquire_owned().unwrap()),
+        };
+        let id = TransferId(1);
+        transfers.uploads.lock().await.insert(id, upload.clone());
+
+        // Generation 1 fails; before its post-mortem runs, the host's
+        // FileRetry claims generation 2 (what spawn_upload_range does under
+        // the uploads lock).
+        let superseded = upload.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let live = upload.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        assert_ne!(superseded, live);
+
+        // The stale task's failure post-mortem must be a no-op.
+        assert!(
+            !retire_failed_upload(&transfers, id, &upload, superseded).await,
+            "the superseded generation owns nothing"
+        );
+        assert!(
+            !upload.cancelled.load(Ordering::Relaxed),
+            "the live retry must not be cancelled"
+        );
+        assert!(
+            transfers.uploads.lock().await.contains_key(&id),
+            "the live transfer stays registered"
+        );
+
+        // The live generation's own failure still retires the transfer.
+        assert!(retire_failed_upload(&transfers, id, &upload, live).await);
+        assert!(upload.cancelled.load(Ordering::Relaxed));
+        assert!(transfers.uploads.lock().await.is_empty());
     }
 
     #[tokio::test]

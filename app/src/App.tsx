@@ -55,9 +55,11 @@ import { KeyBar } from "./KeyBar";
 import { CommandBar } from "./CommandBar";
 import { applyLatches, modifySequence } from "./lib/keys";
 import { installImeEditInput } from "./lib/imeInput";
+import { computerLabel } from "./lib/computerName";
 import { QrScanner } from "./QrScanner";
 import { AgentView } from "./AgentView";
 import { SetupHelp } from "./SetupHelp";
+import { SessionDrafts } from "./lib/sessionDrafts";
 import logo from "./assets/logo.png";
 import { AboutScreen, LicencesScreen } from "./About";
 
@@ -189,7 +191,33 @@ function measureCellRatio(fontFamily: string): number {
 }
 
 export default function App() {
+  let dismissAgentLayer: (() => boolean) | null = null;
+  let appElement: HTMLDivElement | undefined;
   const [view, setView] = createSignal<View>("list");
+  createEffect(() => {
+    view();
+    let observer: ResizeObserver | undefined;
+    const measure = () => {
+      const header = [...(appElement?.querySelectorAll<HTMLElement>(".portty-header") ?? [])]
+        .find((element) => element.offsetHeight > 0);
+      if (header) appElement?.style.setProperty("--portty-header-bottom", `${header.getBoundingClientRect().bottom}px`);
+    };
+    const frame = requestAnimationFrame(() => {
+      measure();
+      observer = new ResizeObserver(measure);
+      appElement?.querySelectorAll(".portty-header").forEach((header) => observer?.observe(header));
+    });
+    window.addEventListener("resize", measure);
+    window.visualViewport?.addEventListener("resize", measure);
+    window.visualViewport?.addEventListener("scroll", measure);
+    onCleanup(() => {
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      window.visualViewport?.removeEventListener("resize", measure);
+      window.visualViewport?.removeEventListener("scroll", measure);
+    });
+  });
   const [paired, setPaired] = createSignal(false);
   const [ticket, setTicket] = createSignal("");
   // The comparison code the host asks a human to confirm. Set mid-handshake by
@@ -225,6 +253,22 @@ export default function App() {
     }
     return t.startsWith("portty1:") || t.startsWith("portty3:");
   };
+  const pairingHint = () => {
+    const value = ticket().trim();
+    if (!value) return "Scan the QR code or paste the full setup code from portty pair.";
+    if (/^[0-9a-fA-F]{64}$/.test(value)) {
+      return canPair() ? "Ready to pair with this computer." : "Enter all six words from your computer to continue.";
+    }
+    return canPair() ? "Ready to pair with this computer." : "Paste the full setup code. It starts with portty1: or portty3:.";
+  };
+  let pairCodeElement: HTMLDivElement | undefined;
+  createEffect(() => {
+    if (!pairCode()) return;
+    requestAnimationFrame(() => {
+      pairCodeElement?.scrollIntoView({ block: "center" });
+      pairCodeElement?.focus({ preventScroll: true });
+    });
+  });
 
   /** The status pill only renders on the home header - a failure reported
    *  while the user is in the terminal or agent view would be invisible.
@@ -733,6 +777,12 @@ export default function App() {
   // ── Command composer ── see CommandBar.tsx for why the line is composed
   // locally instead of typed straight into the PTY.
   const [draft, setDraft] = createSignal("");
+  const sessionDrafts = new SessionDrafts();
+  let terminalDraft = sessionDrafts.forSession("unpaired", 0, "terminal");
+  const changeTerminalDraft = (text: string) => {
+    setDraft(text);
+    terminalDraft.write(text);
+  };
   let draftEl: HTMLInputElement | undefined;
   /**
    * Which surface the user last aimed input at.
@@ -766,7 +816,7 @@ export default function App() {
     const line = draft().trim();
     if (!line) return;
     sendInput(`${line}\r`);
-    setDraft("");
+    changeTerminalDraft("");
   };
   // Showing/hiding the row changes the terminal's height. altScreen already
   // calls applyLayout synchronously at the write callback - that runs before
@@ -831,7 +881,7 @@ export default function App() {
       const start = draftEl.selectionStart ?? draftEl.value.length;
       const end = draftEl.selectionEnd ?? start;
       const next = draftEl.value.slice(0, start) + flat + draftEl.value.slice(end);
-      setDraft(next);
+      changeTerminalDraft(next);
       draftEl.focus();
       const caret = start + flat.length;
       draftEl.setSelectionRange(caret, caret);
@@ -1348,10 +1398,8 @@ export default function App() {
     echo.reset();
     recentOutput = "";
     sensitivePrompt = false;
-    // An uncommitted draft belongs to the session it was typed for. Carrying it
-    // across an attach would leave a command aimed at one host sitting one tap
-    // from Send on another.
-    setDraft("");
+    terminalDraft = sessionDrafts.forSession(policyHost(), id, "terminal");
+    setDraft(terminalDraft.read());
     setInputTarget("terminal");
     // A modifier armed against the old session must not fire into the new one.
     clearLatches();
@@ -1725,6 +1773,10 @@ export default function App() {
    *  disagree with what the switcher shows. Per host, so switching machines
    *  switches the default with it. */
   const savedHost = () => hostList().find((h) => h.id === policyHost());
+  // Where every terminal, agent and command lives. Named next to each action so
+  // it is never implied: this app only shows and controls a session that runs
+  // on the computer.
+  const computerName = () => computerLabel(savedHost());
   const hostDefaultDir = () => savedHost()?.default_dir ?? "";
   /** Which root the default is relative to. Absent means the workspace, which is
    *  also what every pre-v10 stored default meant. */
@@ -1844,7 +1896,7 @@ export default function App() {
   const openPickerAtDefault = async () => {
     const preferred = hostDefaultDir();
     const root = hostDefaultRoot();
-    if ((preferred === "" && root === "workspace") || (await browseDir(preferred, root))) return;
+    if (await browseDir(preferred, root)) return;
     // Workspace root FIRST, then the message: `browseDir` clears the error slot as
     // it starts, so telling the user before falling back would wipe what we said.
     // The fallback is always the workspace, since the saved root itself may be the
@@ -1913,7 +1965,7 @@ export default function App() {
     <>
       <div class="portty-dir-path" aria-live="polite">
         <Icon name="host" class="portty-btn-icon" />
-        <span class="portty-dir-path-text">{dirRel() === "" ? "workspace root" : dirRel()}</span>
+        <span class="portty-dir-path-text">{ROOT_LABEL[dirRoot()]}{dirRel() ? ` / ${dirRel()}` : " root"}</span>
         {props.trailing}
       </div>
       {props.caption}
@@ -2094,6 +2146,9 @@ export default function App() {
    * (see maybeAutoApprove). Called at the START of any connect op so replayed
    * cards can never be evaluated under the PREVIOUS host's policy. */
   const resetPolicyToLoading = () => {
+    // Session ids can change across reconnects/restarts. Navigation drafts are
+    // deliberately retained only within the current connection.
+    sessionDrafts.clear();
     setPolicyHost("unpaired");
     setPolicy(DEFAULT_POLICY);
   };
@@ -2318,11 +2373,16 @@ export default function App() {
       // it should background the app (handled by returning false), never count
       // as an unlock. BiometricGate owns this flag.
       if (w.__porttyLocked) return false;
-      // 1) Transient overlays first (topmost UI).
-      if (transferSheet()) {
-        setTransferSheet(null);
-        return true;
+      if (transferSheet()) { setTransferSheet(null); return true; }
+      if (view() === "list" && armedKillId() != null) { setArmedKillId(null); return true; }
+      if (view() === "agent" && dismissAgentLayer?.()) return true;
+      if (view() === "terminal") {
+        if (termMenu()) { setTermMenu(false); setArmedKillId(null); return true; }
+        if (keysExpanded()) { setKeysExpanded(false); refitAfterBarToggle(); return true; }
+        if (selectMode()) { exitSelectMode(); return true; }
       }
+      if (view() === "pair" && scanning()) { setScanning(false); return true; }
+      // 1) Transient overlays first (topmost UI).
       if (showAgentPicker()) {
         setShowAgentPicker(false);
         return true;
@@ -2422,7 +2482,11 @@ export default function App() {
    *  session than the one whose actions it lists. */
   const [termMenu, setTermMenu] = createSignal(false);
   createEffect(
-    on([view, activeId], () => setTermMenu(false), { defer: true }),
+    on([view, activeId], () => {
+      setTermMenu(false);
+      setArmedKillId(null);
+      window.clearTimeout(armedKillTimer);
+    }, { defer: true }),
   );
   const killWithConfirm = (id: number) => {
     if (armedKillId() === id) {
@@ -2443,7 +2507,7 @@ export default function App() {
     } else {
       setArmedKillId(id);
       window.clearTimeout(armedKillTimer);
-      armedKillTimer = window.setTimeout(() => setArmedKillId(null), 3500);
+      armedKillTimer = window.setTimeout(() => setArmedKillId(null), 30_000);
     }
   };
 
@@ -2911,6 +2975,8 @@ export default function App() {
     );
     unlistens.push(
       await portty.onRemoved((id) => {
+        sessionDrafts.forSession(policyHost(), id, "terminal").write("");
+        sessionDrafts.forSession(policyHost(), id, "agent").write("");
         setSessions((p) => p.filter((s) => s.id !== id));
         // Drop per-session render state so the maps don't grow unbounded.
         setHostSizes((p) => {
@@ -3230,6 +3296,7 @@ export default function App() {
 
   return (
     <div
+      ref={appElement}
       class="portty-app flex h-full flex-col text-neutral-200"
       classList={{ "portty-app--term": view() === "terminal" || view() === "agent" }}
     >
@@ -3247,13 +3314,13 @@ export default function App() {
       </Show>
       {/* Status changes are only visible in the home header's pill; away from
           home they'd vanish - surface them as a transient toast instead. */}
-      <Show when={statusToast() && !showsStatusInline(view()) && !inputNotice()}>
+      <Show when={statusToast() && !showsStatusInline(view()) && !inputNotice() && !linkHold()}>
         <div class="portty-reconnect-toast portty-status-toast">{statusToast()}</div>
       </Show>
       {/* ── TERMINAL ── always mounted so xterm survives view switches; hidden
           (display:none) unless we're viewing it. */}
-      <div class={view() === "terminal" ? "flex h-full flex-col" : "hidden"}>
-        <header class="portty-header">
+      <div class={view() === "terminal" ? "flex h-full flex-col" : "hidden"} classList={{ "portty-terminal--transfer": !!transferSheet() }}>
+        <header class="portty-header portty-terminal-header">
           <button
             class="portty-icon-btn"
             onClick={backToList}
@@ -3262,8 +3329,11 @@ export default function App() {
           >
             <Icon name="arrow-left" />
           </button>
-          <span class="portty-header-title truncate">
-            {sessions().find((s) => s.id === activeId())?.title ?? "terminal"}
+          <span class="portty-agent-identity portty-terminal-identity">
+            <span class="portty-header-title truncate">
+              {sessions().find((s) => s.id === activeId())?.title ?? "terminal"}
+            </span>
+            <span class="portty-agent-host">Running on {computerName()}</span>
           </span>
           {/* Perceived keystroke latency (echo round-trip EWMA) - the same
               measurement that gates predictive echo, surfaced for LAN vs LTE
@@ -3584,7 +3654,7 @@ export default function App() {
         <Show when={commandBarVisible()}>
           <CommandBar
             value={draft()}
-            onInput={setDraft}
+            onInput={changeTerminalDraft}
             onSubmit={submitDraft}
             onFocus={focusComposer}
             onBlur={() => setComposerFocused(false)}
@@ -3624,8 +3694,11 @@ export default function App() {
         />
       </div>
 
-      <Show when={view() === "agent"}>
+      <Show when={view() === "agent" ? activeId() : null} keyed>
         <AgentView
+          hostName={computerName()}
+          draftSlot={sessionDrafts.forSession(policyHost(), activeId()!, "agent")}
+          registerDismiss={(handler) => { dismissAgentLayer = handler; }}
           session={sessions().find((session) => session.id === activeId())}
           events={activeId() == null ? [] : (agentEvents().get(activeId()!) ?? [])}
           permissions={permissions().filter((request) => request.id === activeId())}
@@ -3923,10 +3996,7 @@ export default function App() {
                       </div>
                     }
                   >
-                    <SetupHelp
-                      copy={clipboardWrite}
-                      onOpenGuide={() => openLink(SETUP_GUIDE_URL)}
-                    />
+                    <SetupHelp onOpenGuide={() => openLink(SETUP_GUIDE_URL)} />
                   </Show>
                 </Show>
               }
@@ -3939,14 +4009,19 @@ export default function App() {
                       classList={{
                         "portty-session-card--waiting": pendingFor(s.id) > 0,
                       }}
-                      onClick={() => {
-                        if (renamingId() !== s.id) openSession(s);
+                      onClick={(event) => {
+                        if (event.target === event.currentTarget && renamingId() !== s.id) openSession(s);
                       }}
                     >
                       <Show
                         when={renamingId() === s.id}
                         fallback={
                           <>
+                            <button
+                              class="portty-session-open"
+                              aria-label={`Open ${s.title}${pendingFor(s.id) ? `, ${pendingFor(s.id)} approvals waiting` : ""}`}
+                              onClick={() => openSession(s)}
+                            >
                             <span
                               class="portty-session-icon"
                               title={
@@ -3993,11 +4068,12 @@ export default function App() {
                                 </span>
                               </Show>
                             </span>
+                            </button>
                             <div
                               class="portty-session-actions"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              <button title="Rename" onClick={() => startRename(s)}>
+                              <button title="Rename" aria-label={`Rename ${s.title}`} onClick={() => startRename(s)}>
                                 <Icon name="edit" />
                               </button>
                               <button
@@ -4007,11 +4083,13 @@ export default function App() {
                                     : "End session"
                                 }
                                 classList={{ "portty-kill-armed": armedKillId() === s.id }}
-                                onClick={() => killWithConfirm(s.id)}
+                                aria-label={`End ${s.title}`}
+                                aria-expanded={armedKillId() === s.id}
+                                onClick={() => { if (armedKillId() !== s.id) killWithConfirm(s.id); }}
                               >
                                 <Icon name="power" />
                                 <Show when={armedKillId() === s.id}>
-                                  <span class="portty-icon-confirm-mark">?</span>
+                                  <span class="portty-icon-confirm-mark" aria-hidden="true">?</span>
                                 </Show>
                               </button>
                             </div>
@@ -4035,6 +4113,15 @@ export default function App() {
                           </button>
                           <button title="Cancel" onClick={() => setRenamingId(null)}>
                             <Icon name="close" />
+                          </button>
+                        </div>
+                      </Show>
+                      <Show when={armedKillId() === s.id && renamingId() !== s.id}>
+                        <div class="portty-session-confirm" role="group" aria-label={`Confirm ending ${s.title}`}>
+                          <p>End “{s.title}”? This stops its process on your computer.</p>
+                          <button class="portty-btn-ghost" onClick={() => setArmedKillId(null)}>Keep session</button>
+                          <button class="portty-btn-ghost portty-session-confirm-end" onClick={() => killWithConfirm(s.id)}>
+                            End session
                           </button>
                         </div>
                       </Show>
@@ -4083,6 +4170,9 @@ export default function App() {
               <Show when={showTerminalPicker()}>
                 <div class="portty-agent-picker">
                   <div class="portty-dir-picker">
+                    <p class="portty-dir-where">
+                      A new terminal opens on <strong>{computerName()}</strong>, in this folder:
+                    </p>
                     {/* The sheet OPENS on your default folder, so "Open here" is
                         one tap to where you usually work and there is no separate
                         shortcut row duplicating it.
@@ -4145,7 +4235,7 @@ export default function App() {
                       // rows had no stars, which is a promise the UI did not keep.
                       caption={
                         <p class="portty-dir-hint">
-                          {dirIsDefault()
+                          {dirIsDefault() && (dirRel() !== "" || dirRoot() !== "workspace")
                             ? "New terminals open here by default. Tap its star to clear it."
                             : hostDefaultDir() === "" && hostDefaultRoot() === "workspace"
                               ? "New terminals open in the workspace root. Tap any folder’s star to make it the default."
@@ -4198,6 +4288,9 @@ export default function App() {
                             request failed) stays tappable - refusing an agent we
                             have no information about would be worse than letting
                             the start fail with the host's own explanation. */}
+                        <p class="portty-dir-where">
+                          Start a coding agent on <strong>{computerName()}</strong>:
+                        </p>
                         <For
                           each={
                             [
@@ -4233,6 +4326,10 @@ export default function App() {
                   >
                     {(provider) => (
                       <div class="portty-dir-picker">
+                        <p class="portty-dir-where">
+                          {PROVIDER_LABEL[provider()] ?? provider()} starts on{" "}
+                          <strong>{computerName()}</strong>, in this folder:
+                        </p>
                         {/* The path the agent will actually run in, shown before
                             you commit - the old flow gave no indication at all. */}
                         <FolderBrowser />
@@ -4473,6 +4570,8 @@ export default function App() {
                         autocorrect="off"
                         autocomplete="off"
                         spellcheck={false}
+                        aria-describedby="portty-pair-hint"
+                        aria-invalid={!!ticket().trim() && !canPair() && !/^[0-9a-fA-F]{64}$/.test(ticket().trim())}
                       />
                     </label>
                     {/* A bare NodeId carries no secret, so the phrase is the
@@ -4483,6 +4582,7 @@ export default function App() {
                         <input
                           class="portty-input portty-input--mono"
                           placeholder="raven-quartz-mellow-pixel-ridge-onyx"
+                          aria-describedby="portty-pair-hint"
                           value={phrase()}
                           onInput={(e) => setPhrase(e.currentTarget.value)}
                           autocapitalize="off"
@@ -4499,11 +4599,12 @@ export default function App() {
                     >
                       {connecting() ? "Connecting…" : "Pair"}
                     </button>
+                    <p id="portty-pair-hint" class="portty-hint" role="status">{pairingHint()}</p>
                     {/* The host will not finish pairing until a human there
                         confirms this code, so it has to stay on screen for the
                         whole wait - not flash past. */}
                     <Show when={pairCode()}>
-                      <div class="portty-pair-code" role="status" aria-live="polite">
+                      <div ref={pairCodeElement} class="portty-pair-code" role="status" aria-live="polite" tabIndex={-1}>
                         <p class="portty-pair-code__label">
                           Check this matches the code on your computer, then confirm it there.
                         </p>

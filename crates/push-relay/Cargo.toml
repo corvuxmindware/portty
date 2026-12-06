@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
 description = "Blind, self-hostable wake-only push relay for Portty"
 
 [dependencies]
@@ -34,3 +35,7 @@ base64 = "0.22"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+
+# Inherit the workspace lint escalation (CARGOLINT-001).
+[lints]
+workspace = true

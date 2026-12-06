@@ -329,6 +329,12 @@ where
 /// plain text on every connect, so whoever runs the network's DNS could follow
 /// one computer's ID across networks - for a record the HTTPS lookup already
 /// fetches from the same server.
+///
+/// Hostnames (n0's relays, the pkarr server) resolve through
+/// [`crate::dns_fallback::dns_resolver`]: the system resolver first, public
+/// resolvers only if it fails. A router that refuses `dns.iroh.link` otherwise
+/// stops the host publishing and the phone finding it, and the compact QR - which
+/// carries no addresses - can never pair on that network.
 pub async fn build_endpoint(
     identity: &Identity,
     relay_mode: RelayMode,
@@ -348,6 +354,7 @@ pub async fn build_endpoint(
         .send_window(tuning.send_window_bytes)
         .build();
     Endpoint::builder(presets::Minimal)
+        .dns_resolver(crate::dns_fallback::dns_resolver())
         .address_lookup(PkarrPublisher::n0_dns())
         .address_lookup(PkarrResolver::n0_dns())
         .secret_key(secret)

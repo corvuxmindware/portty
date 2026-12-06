@@ -36,6 +36,7 @@ export function CommandBar(props: {
   ref: (el: HTMLInputElement) => void;
 }) {
   const empty = () => !props.value.trim();
+  let composing = false;
 
   return (
     <div class="portty-cmdbar" role="group" aria-label="Command composer">
@@ -45,7 +46,7 @@ export function CommandBar(props: {
         type="text"
         value={props.value}
         onFocus={props.onFocus}
-        onBlur={props.onBlur}
+        onBlur={() => { composing = false; props.onBlur(); }}
         placeholder="Type a command…"
         // Every one of these off: a shell command is not prose. Autocorrect
         // rewriting `-rf` or capitalizing a path is the exact failure the
@@ -56,9 +57,11 @@ export function CommandBar(props: {
         spellcheck={false}
         enterkeyhint="send"
         aria-label="Command to send to the terminal"
+        onCompositionStart={() => { composing = true; }}
+        onCompositionEnd={() => { composing = false; }}
         onInput={(event) => props.onInput(event.currentTarget.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !event.isComposing && !composing && event.keyCode !== 229) {
             event.preventDefault(); // keep the newline out of the field
             props.onSubmit();
           }

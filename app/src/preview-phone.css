@@ -51,15 +51,15 @@ body.portty-preview-phone .portty-lock {
 }
 
 body.portty-preview-phone .portty-reconnect-toast {
-  top: calc(var(--preview-safe-top) + 3.5rem);
+  top: calc(var(--portty-header-bottom, calc(var(--preview-safe-top) + 3.5rem)) + 6px);
 }
 
 body.portty-preview-phone .portty-status-toast {
-  top: calc(var(--preview-safe-top) + 5.6rem);
+  top: calc(var(--portty-header-bottom, calc(var(--preview-safe-top) + 3.5rem)) + 2.1rem);
 }
 
 body.portty-preview-phone .portty-link-banner {
-  top: calc(var(--preview-safe-top) + 3.5rem);
+  top: calc(var(--portty-header-bottom, calc(var(--preview-safe-top) + 3.5rem)) + 6px);
 }
 
 /* OS notification banner. Like `.preview-system-status` above, this is iOS

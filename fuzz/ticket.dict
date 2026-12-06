@@ -1,0 +1,30 @@
+# libFuzzer dictionary for portty pairing tickets (fuzz target: ticket_decode)
+# Magic prefixes — decode_ticket/decode_ticket_secret branch on these first.
+"portty1:"
+"portty2:"
+"portty3:"
+# JSON field names of TicketWire (serde uses bare field names).
+"nid"
+"a"
+"r"
+"s"
+# Structural JSON tokens the ticket body parses with (serde_json).
+"{"
+"}"
+"["
+"]"
+"\""
+":"
+","
+"null"
+# Relay-URL and address shapes inside "r" / "a".
+"https://"
+"http://"
+"127.0.0.1"
+"::1"
+".invalid"
+# Hex NodeId alphabet.
+"0123456789abcdef"
+"ABCDEF"
+# base64url alphabet (no pad) for the ticket body.
+"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"

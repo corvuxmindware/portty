@@ -89,7 +89,7 @@ fn push_entitlement_is_production_for_release_and_development_for_debug() {
 /// Bump every constant below together - see packaging/MAC_IOS_BUILD_RUNBOOK.md
 /// section 5.
 const MARKETING_VERSION: &str = "0.1.3";
-const BUILD_NUMBER: &str = "1.30";
+const BUILD_NUMBER: &str = "1.32";
 
 #[test]
 fn info_plist_has_mobile_permission_descriptions_and_build_number() {

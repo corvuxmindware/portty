@@ -2,9 +2,23 @@
 name = "portty-app"
 version = "0.1.0"
 edition = "2021"
+# Measured MSRV floor (MSRV-002): the app is its own workspace, so this must
+# be declared here - the root `[workspace.package]` cannot reach it. The
+# locked dependency set needs Rust 1.91 (iroh 1.0.3 declares rust-version
+# 1.91); the CI MSRV job keeps this claim honest.
+rust-version = "1.91"
 authors = ["Corvux Mindware"]
 license = "Apache-2.0"
 description = "Portty phone app - Tauri 2 + SolidJS core."
+
+# The app is its own Cargo workspace, so it needs its own lint escalation
+# (CARGOLINT-002; the root `[workspace.lints]` cannot reach it). Both lints
+# are allow-by-default and therefore invisible to CI's `-D warnings`:
+# `undocumented_unsafe_blocks` keeps every `unsafe` block - e.g. the JNI FFI
+# in android_documents.rs - carrying a `// SAFETY:` contract.
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
 
 [lib]
 name = "portty_app_lib"

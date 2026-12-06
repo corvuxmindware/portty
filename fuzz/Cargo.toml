@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 postcard = { version = "1", features = ["alloc"] }
+serde = "1"
 portty-protocol = { path = "../crates/protocol" }
 portty-transport = { path = "../crates/transport" }
 
@@ -30,6 +31,13 @@ bench = false
 [[bin]]
 name = "ticket_decode"
 path = "fuzz_targets/ticket_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_decode"
+path = "fuzz_targets/relay_decode.rs"
 test = false
 doc = false
 bench = false

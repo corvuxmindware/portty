@@ -114,6 +114,7 @@ const savedHosts: SavedHost[] = [
 ];
 
 const disconnectedAtBoot = new Set([
+  "pair-invalid",
   "home-disconnected",
   "home-first-run",
   "pair",
@@ -122,6 +123,7 @@ const disconnectedAtBoot = new Set([
 ]);
 
 const emptySessionScenarios = new Set([
+  "pair-invalid",
   "home-empty",
   "home-disconnected",
   "home-first-run",
@@ -489,6 +491,7 @@ function pendingPermissions(): AgentPermission[] {
         permission("edit-css", "Edit app/src/styles.css", "write", "Always Allow Edit(app/**)"),
       ];
     case "agent-permission-routine":
+    case "agent-permission-context":
     case "agent-permission-standing":
       // Deliberately repeated: this is the fixture that exercises
       // `dedupePermissionLabel`, which collapses an adapter's own duplicated
@@ -1011,6 +1014,29 @@ async function driveScenario(): Promise<void> {
   }
 
   switch (scenario) {
+    case "home-session-end-confirm":
+      (await waitFor(() => document.querySelector<HTMLButtonElement>('[aria-label="End project-portty"]'))).click();
+      await waitFor(() => document.querySelector(".portty-session-confirm"));
+      break;
+    case "agent-permission-context":
+      await openAgent();
+      await waitFor(() => document.querySelector(".portty-agent-permission"));
+      await clickText(".portty-approval-context-toggle", "Show conversation");
+      break;
+    case "terminal-draft": {
+      await openTerminal();
+      const field = await waitFor(() => document.querySelector<HTMLInputElement>(".portty-cmdbar-input"));
+      field.value = "cargo test --workspace";
+      field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+      break;
+    }
+    case "agent-draft": {
+      await openAgent();
+      const field = await waitFor(() => document.querySelector<HTMLTextAreaElement>(".portty-agent-composer textarea"));
+      field.value = "Review the mobile UI changes.\nKeep terminal input and approval scope unchanged.";
+      field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+      break;
+    }
     case "home-connected":
       await waitFor(() =>
         document.querySelectorAll(".portty-session-card").length === sessions.length
@@ -1024,10 +1050,10 @@ async function driveScenario(): Promise<void> {
     case "home-disconnected":
       await waitFor(() => byText("button", "Reconnect"));
       break;
-    // Waits for the card's command line: the card only renders once the saved
-    // hosts have been read and found empty.
+    // Waits for the card's setup-guide button: the card only renders once the
+    // saved hosts have been read and found empty.
     case "home-first-run":
-      await waitFor(() => document.querySelector(".portty-setup-command code"));
+      await waitFor(() => document.querySelector(".portty-setup-guide"));
       break;
     case "home-host-menu":
       (await waitFor(() => document.querySelector<HTMLButtonElement>('[aria-label="Switch host"]'))).click();
@@ -1086,10 +1112,16 @@ async function driveScenario(): Promise<void> {
       await waitFor(() => byText(".portty-dir-entry", "Documents"));
       break;
     case "pair":
+    case "pair-invalid":
     case "pair-node-id":
     case "pair-confirm": {
       await clickText("button", "Connect to a host");
       await waitFor(() => document.querySelector(".portty-card"));
+      if (scenario === "pair-invalid") {
+        const field = await waitFor(() => document.querySelector<HTMLTextAreaElement>(".portty-field textarea"));
+        field.value = "incomplete setup code";
+        field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+      }
       if (scenario === "pair-node-id") {
         const ticket = await waitFor(() => document.querySelector<HTMLTextAreaElement>(".portty-field textarea"));
         ticket.value = "a".repeat(64);
@@ -1216,7 +1248,7 @@ async function driveScenario(): Promise<void> {
       // Standing grants live behind the "Remember this decision…" disclosure -
       // open it, then arm the grant.
       (
-        await waitFor(() => document.querySelector<HTMLButtonElement>(".portty-agent-permission-actions .is-grants"))
+        await waitFor(() => document.querySelector<HTMLButtonElement>(".portty-agent-permission-secondary .is-grants"))
       ).click();
       (
         await waitFor(() => document.querySelector<HTMLButtonElement>(".portty-agent-permission-grants .is-standing"))

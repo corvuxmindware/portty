@@ -552,6 +552,62 @@ pub async fn serve(identity_dir: &Path, seed_sessions: usize) -> crate::error::H
     Ok(())
 }
 
+/// Relay selection for the serving endpoint, from `PORTTY_RELAY_URL`.
+///
+/// Unset/empty/`default` → n0's public relays (the out-of-box behavior).
+/// `disabled`/`none`/`off` → no relays at all (direct connections only; a
+/// phone behind a hard NAT will likely fail to connect - for people who want
+/// zero third-party dependency and accept that).
+/// Anything else → one or more self-hosted iroh relay URLs (`https://…`),
+/// comma- or space-separated. A URL that fails to parse falls back to the
+/// default map with a warning rather than silently disabling relay fallback:
+/// this knob exists so people can point at their own relay, and a typo that
+/// produced "no relays" would look like the host being unreachable.
+///
+/// Only the HOST honors this. Phones keep n0's map so a paired phone can still
+/// find the host; a self-hosted relay is published in the host's pkarr record
+/// either way.
+fn relay_mode_from_env() -> RelayMode {
+    relay_mode_from_value(std::env::var("PORTTY_RELAY_URL").ok().as_deref())
+}
+
+fn relay_mode_from_value(raw: Option<&str>) -> RelayMode {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return RelayMode::Default;
+    };
+    if raw.eq_ignore_ascii_case("default") {
+        return RelayMode::Default;
+    }
+    if ["disabled", "none", "off"]
+        .iter()
+        .any(|word| raw.eq_ignore_ascii_case(word))
+    {
+        tracing::warn!(
+            "PORTTY_RELAY_URL=disabled: relays are OFF - phones behind hard NATs \
+             will not be able to connect"
+        );
+        return RelayMode::Disabled;
+    }
+    let urls: Vec<iroh::RelayUrl> = raw
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<iroh::RelayUrl>())
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                value = raw,
+                "PORTTY_RELAY_URL is not a valid relay URL list; using n0's default relays"
+            );
+            Vec::new()
+        });
+    if urls.is_empty() {
+        return RelayMode::Default;
+    }
+    RelayMode::custom(urls)
+}
+
 /// Build the identity + iroh endpoint, print the pairing ticket + PIN, and seed
 /// `seed_sessions` shells. Returns the shared session manager, the endpoint
 /// (the caller must keep it alive for the connection lifetime), the handshake
@@ -573,7 +629,7 @@ pub async fn setup(
         warn!(%error, "could not prune stale ACP event logs");
     }
     let identity = Identity::load_or_create(identity_dir)?;
-    let endpoint = build_endpoint(&identity, RelayMode::Default).await?;
+    let endpoint = build_endpoint(&identity, relay_mode_from_env()).await?;
     let mgr = SessionManager::new_with_cap(crate::session::scrollback_cap_from_env());
     let peers = Arc::new(AsyncMutex::new(PeerStore::load(identity_dir)?));
 
@@ -1048,22 +1104,45 @@ pub async fn accept_loop(
             } else {
                 ResumedWith::CurrentToken
             };
-            let pair_id = match peers.lock().await.commit_host_handshake(
-                outcome.peer_device_id,
-                HandshakeCommit {
-                    ticket: None,
-                    token: outcome.reconnect_token,
-                    resumed: outcome.resumed,
-                    candidate_pair_id: outcome.pair_id,
-                    candidate_event_key: outcome.pair_event_key,
-                    observed_revocation,
-                    observed_token,
-                },
-                resumed_with,
-            ) {
-                Ok(pair_id) => pair_id,
-                Err(e) => {
+            // The commit's durability chain (write+fsync, rename+fsync, parent
+            // fsync - see `CredentialStore::write`) must not run inline here:
+            // it holds the process-wide peers mutex for as long as the disk
+            // takes, so on a slow or network-backed home dir one authenticated
+            // reconnect could stall every other handshake, the per-frame
+            // revocation checks, and the pairing queue behind a single flush -
+            // with the peer choosing when to trigger it, and enough concurrent
+            // commits able to pin every runtime worker. `spawn_blocking` puts
+            // the fsync work on the blocking pool (tasks waiting on the mutex
+            // park asynchronously instead of blocking workers), and this task
+            // still awaits the durable outcome before acknowledging the phone,
+            // so the commit-before-ack ordering is unchanged.
+            let commit_peers = peers.clone();
+            let commit_peer = outcome.peer_device_id;
+            let commit = HandshakeCommit {
+                ticket: None,
+                token: outcome.reconnect_token,
+                resumed: outcome.resumed,
+                candidate_pair_id: outcome.pair_id,
+                candidate_event_key: outcome.pair_event_key,
+                observed_revocation,
+                observed_token,
+            };
+            let pair_id = match tokio::task::spawn_blocking(move || {
+                commit_peers.blocking_lock().commit_host_handshake(
+                    commit_peer,
+                    commit,
+                    resumed_with,
+                )
+            })
+            .await
+            {
+                Ok(Ok(pair_id)) => pair_id,
+                Ok(Err(e)) => {
                     warn!(peer = %outcome.peer_device_id, error = %e, "rejecting completed handshake: pair state changed or could not be persisted");
+                    return;
+                }
+                Err(e) => {
+                    warn!(peer = %outcome.peer_device_id, error = %e, "rejecting completed handshake: the durable commit did not complete");
                     return;
                 }
             };
@@ -1084,8 +1163,12 @@ pub async fn accept_loop(
                 // Not rolled back on purpose: a send error can arrive after the
                 // bytes actually reached the phone, and restoring the old token then
                 // would put us in the worse direction. Accepting one honest failure
-                // beats guessing. (A one-reconnect grace period on the previous
-                // token would remove this cliff; it needs peer-store support.)
+                // beats guessing. This cliff is smaller than it looks: the commit
+                // stages the phone's pre-rotation token as a one-use grace
+                // credential (`PeerStore::commit_host_handshake`), so a phone that
+                // missed this ack reconnects on its previous token exactly like any
+                // other missed rotation - only a phone that misses BOTH the ack and
+                // that one grace window must run `portty pair` again.
                 warn!(peer = %outcome.peer_device_id, error = %e, "paired but could not acknowledge the phone; it must re-pair with `portty pair`");
                 return;
             }
@@ -1697,7 +1780,27 @@ async fn handle_client(
                             .await?;
                             continue;
                         }
-                        let result = peers.lock().await.revoke(&phone_device_id);
+                        // `revoke` persists a durable tombstone and then a
+                        // Required-durability credential cleanup - the same
+                        // fsync chain as the handshake commit, so the same
+                        // rule: it runs on the blocking pool, never on a
+                        // runtime worker holding the global peers mutex. (The
+                        // nearby `notify_revoked` push work already spawns for
+                        // the same class of reason.) The reply below still
+                        // waits for the durable outcome before telling the
+                        // phone it is unpaired.
+                        let revoke_peers = peers.clone();
+                        let revoked_peer = phone_device_id;
+                        let result = match tokio::task::spawn_blocking(move || {
+                            revoke_peers.blocking_lock().revoke(&revoked_peer)
+                        })
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(e) => Err(std::io::Error::other(format!(
+                                "revocation task failed: {e}"
+                            ))),
+                        };
                         match result {
                             Ok(record) => {
                                 if let Some(ctx) = &push_ctx {
@@ -2624,6 +2727,45 @@ mod tests {
                 actual: "PairingProof",
             }
         )));
+    }
+
+    #[test]
+    fn relay_url_env_selects_default_disabled_or_custom() {
+        // Unset / empty / whitespace / "default" → n0's public map.
+        for raw in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("default"),
+            Some("DEFAULT"),
+        ] {
+            let mode = relay_mode_from_value(raw);
+            assert!(
+                matches!(mode, RelayMode::Default),
+                "{raw:?} must select the default relays"
+            );
+        }
+        // Explicit off switches.
+        for raw in ["disabled", "None", "OFF"] {
+            assert!(matches!(
+                relay_mode_from_value(Some(raw)),
+                RelayMode::Disabled
+            ));
+        }
+        // A self-hosted relay URL (or several) becomes a custom map of that
+        // size. Relay URLs want a trailing dot for the cert SAN, but the parser
+        // accepts what it accepts - we only pin OUR behavior here.
+        let mode = relay_mode_from_value(Some(
+            "https://use1-1.relay.n0.iroh.link., https://euw-1.relay.n0.iroh.link.",
+        ));
+        assert!(matches!(mode, RelayMode::Custom(_)));
+        assert_eq!(mode.relay_map().len(), 2);
+
+        // A typo must not become "no relays": fall back to the default map.
+        assert!(matches!(
+            relay_mode_from_value(Some("htp:/not a url")),
+            RelayMode::Default
+        ));
     }
 
     /// Startup must arm NOTHING. This is the whole fix for "every daemon restart

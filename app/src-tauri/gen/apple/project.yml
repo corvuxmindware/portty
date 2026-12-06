@@ -105,7 +105,7 @@ targets:
         # ios_release_config tests still asserted 1.14). `ios_release_config.rs`
         # is what catches that now - it pins every copy, so a partial bump fails
         # the build instead of shipping a mismatched archive.
-        CFBundleVersion: "1.30"
+        CFBundleVersion: "1.32"
     # NO target-level `entitlements:` block here. It looks like the obvious way
     # to point at the debug file, but xcodegen turns it into a single
     # CODE_SIGN_ENTITLEMENTS for EVERY configuration - silently outranking the

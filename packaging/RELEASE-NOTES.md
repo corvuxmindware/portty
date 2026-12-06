@@ -1,11 +1,108 @@
 # Portty release notes
 
-> **Note on this file:** the v5 section below is stale - v6, v7 and v8 shipped
-> without an entry here, so it is not a continuous history. Only the v9 section is
-> current. Reconciling the gap is a deliberate call for whoever owns the notes; it
-> is not done here.
+Version numbers identify the product; mobile build numbers and source snapshots
+identify a particular submission. The entries below distinguish published CLI
+artifacts from recorded mobile submissions. Store approval and availability have
+not been independently checked for this history.
 
-## Unreleased - protocol v10
+## Unreleased
+
+- Improve the mobile app's session and approval screens: larger touch controls,
+  readable session/host headers, focused approval review with conversation
+  context, and an explicit end-session confirmation. Load workspace folders
+  when no default is saved and label Home/Workspace paths correctly.
+- Keep unsent terminal and agent drafts when navigating within the current
+  connection, close open panels before Android Back leaves a session, prevent
+  Enter from submitting during text composition, and reveal pairing verification
+  with clearer setup-code guidance. Drafts remain in memory and are cleared
+  across connection changes.
+- Pair by QR on networks whose DNS refuses `dns.iroh.link`. The app and the
+  computer program still ask the network's DNS first, and now fall back to
+  public resolvers (Cloudflare, Google) only when it fails. Before, such a
+  network stopped the computer publishing its address, and a phone that
+  scanned the QR failed with "No addressing information available". Both the
+  app and the computer program need this release for the full fix.
+- Allow automated UI testing to skip the app lock only on a **debug iOS
+  simulator**, with `PORTTY_TEST_NO_LOCK=1`. Release builds and physical phones
+  ignore that override; other values do not enable it.
+- Keep biometric enforcement active when a native platform IPC check fails,
+  rather than treating the phone as a browser. Retry failed checks instead of
+  caching an exemption.
+- Align the iOS configuration and release assertions with recorded build 1.30.
+  This restores the submitted build's version baseline; the next upload must
+  use a new, unused build number.
+- Change the first-run screen so it no longer shows install commands, platform
+  tabs or a Copy button. It now says that Portty runs on the user's own
+  computer, lists the pairing steps and links to the setup guide. The terminal
+  header, the folder sheets and the approval cards now name the computer where
+  the action happens, for example "The coding agent on Desk Mac wants to run a
+  command." Prepared as iOS build 1.32; not uploaded or submitted.
+
+These changes are development work, not a new store or CLI release. The product
+version remains 0.1.3 and the wire protocol remains 11.
+
+## 0.1.3 - iOS build 1.30 (App Review submission recorded 2026-10-31)
+
+Changes after the recorded Android 1027 source snapshot:
+
+- Upgrade to Tauri 2.12 so builds made with the newer iOS SDK launch correctly.
+- Show the QR scanner camera preview on iOS.
+- Make iOS file uploads work and refuse downloads that iOS cannot save.
+- Keep file transfers working while the app lock is enabled.
+- Recover a reconnect that missed one token rotation, using a one-use previous
+  token. Revoked tokens remain refused.
+- Keep the agent picker's "Start new" action reachable when its folder list is
+  long, and fix pairing/host-stop lifecycle problems.
+- Patch dependency advisories, make the iOS app iPhone-only, and update its
+  privacy and encryption declarations.
+
+The release source was [copied to the public repository on 2026-10-31](https://github.com/corvuxmindware/portty/commit/3ef05c66f71e25588b153a6cea7cbae80e4e25f1).
+This source includes fixes newer than the CLI archives and Android submission
+below, despite sharing their product version. Wire protocol: **11**.
+
+## 0.1.3 - Android build 1027 (Play submission recorded 2026-10-15)
+
+First recorded Google Play submission, for Android 10 and newer. Changes after
+the CLI 0.1.3 source snapshot:
+
+- Fix crashes when Android recreates the activity, and fix file upload/download.
+- Hold terminal typing until a resumed connection is confirmed alive, and say
+  clearly when the old session ended.
+- Fix hardware-keyboard typing, status-bar contrast, and startup flashes.
+- Add installation help, an About screen, and open-source licence notices.
+- Show pairing, reconnect, and version-mismatch errors in plain words.
+- Exclude app data from Android backup and phone-to-phone transfer, keep device
+  identifiers out of routine logs, and strip local machine paths from builds.
+
+Wire protocol: **11**. The recorded submission does not establish the current
+Play track or rollout status.
+
+## 0.1.3 - CLI (published 2026-10-08)
+
+Available as [Windows, Linux, and macOS downloads](https://github.com/mrtechnoo/portty/releases/tag/v0.1.3).
+WinGet, Homebrew, and Scoop currently point to these archives, rather than being
+separately compiled versions of the later mobile source.
+
+- Pair with a QR or ticket and confirm matching six-digit codes on both devices;
+  pairing is opened explicitly with `portty pair`.
+- Harden pairing, reconnects, revocation, credential persistence, file transfers,
+  and approval scoping.
+- Resume conversations started by the agent's own CLI and report installed agent
+  providers before selection; update to Agent Client Protocol 2.0.
+- Choose terminal folders from the phone.
+- Fix Windows agent launchers, daemon status/stop/revoke, and PTY reader cleanup.
+- Publish the source and release archives under Apache-2.0 with licence notices.
+
+Wire protocol: **11**. Update the phone app and computer program together;
+0.1.2 and earlier use a different protocol generation.
+
+## Historical implementation notes
+
+The sections below preserve development checkpoints and their verification at
+the time. They are not pending releases. This is not a continuous protocol
+history: v6-v8 and v11 did not receive their own entries in this older log.
+
+## Historical - protocol v10
 
 ### ⚠️ Flag-day: the host and the phone must upgrade together
 
@@ -62,7 +159,7 @@ physical phone. The secret-scan job did not run locally (`gitleaks` is not insta
 on the build machine), and no Windows runner exercised the drive-letter-free
 `home_dir()` path.
 
-## Unreleased - protocol v9
+## Historical - protocol v9
 
 ### ⚠️ Flag-day: the host and the phone must upgrade together
 
@@ -113,7 +210,7 @@ pair over real iroh) · tauri 39 · app `tsc` clean + 156 vitest + production bu
 the v9 handshake against a rebuilt host. The secret-scan job did not run locally
 (`gitleaks` is not installed on the build machine).
 
-## Unreleased - protocol v5 (iOS build 1.11 · Android versionCode 1007)
+## Historical - protocol v5 (iOS build 1.11 · Android versionCode 1007)
 
 ### ⚠️ Flag-day: the host and the phone must upgrade together
 

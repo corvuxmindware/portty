@@ -11,10 +11,12 @@
 //!   crypto/      - pairing (PIN → session secret), envelope (XChaCha20-Poly1305),
 //!                  wordlist (diceware tables for the pairing phrase). Domain-separated (`portty-*`).
 //!   secure       - best-effort file-permission tightening for the identity at rest.
+//!   dns_fallback - system DNS first, public resolvers when it refuses n0's hostnames.
 //! ```
 
 pub mod credential_store;
 pub mod crypto;
+pub mod dns_fallback;
 pub mod error;
 pub mod frame;
 pub mod handshake;
