@@ -964,7 +964,14 @@ impl ScrollbackRing {
     /// Chunks strictly after `after_seq`, or `None` when that boundary has
     /// aged out of the ring (caller falls back to reset + full snapshot).
     fn since(&self, after_seq: u64) -> Option<Vec<Arc<OutputChunk>>> {
-        if after_seq + 1 < self.min_full_seq {
+        // `after_seq + 1` is the first chunk a resuming client still needs; the
+        // plain add overflows on `u64::MAX`. The public path
+        // (`delta_since_and_subscribe`) already refuses future cursors, but
+        // this helper's contract must not lean on that guard: `checked_add`
+        // sends an absurd cursor down the aged-out → full-snapshot branch
+        // instead of panicking in debug builds (ARITHOFL-001).
+        let first_needed = after_seq.checked_add(1)?;
+        if first_needed < self.min_full_seq {
             return None;
         }
         Some(
@@ -6664,6 +6671,39 @@ mod tests {
         assert_eq!(std::fs::read_to_string(marker).unwrap(), "sigterm");
     }
 
+    /// Wait until the spawned shell actually EXECUTES commands. A fresh PTY
+    /// echoes written input before the shell reads it, so an echo in the
+    /// scrollback proves nothing about the shell being live - and a cold
+    /// default shell under load can need a long moment before running its
+    /// first command (exactly how a probe test flaked once in an isolated
+    /// validation run, 2026-11-11). A sentinel `echo` whose OUTPUT appears on
+    /// its own line proves liveness; only then is a probe command meaningful.
+    ///
+    /// `#[cfg(unix)]` matches both callers - without it the helper is dead
+    /// code on Windows and the dedicated Windows clippy job fails at
+    /// `-D warnings` (regression hunt h004-1, 2026-11-11).
+    #[cfg(unix)]
+    async fn await_shell_live(session: &Session) -> bool {
+        const SENTINEL: &str = "PORTTY-SHELL-LIVE";
+        session
+            .write_input(format!("echo {SENTINEL}\n").as_bytes())
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let text = String::from_utf8_lossy(&session.scrollback_snapshot()).into_owned();
+            if text
+                .lines()
+                .any(|line| line.trim_end_matches('\r') == SENTINEL)
+            {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     /// End-to-end fixed-size proof: a spawned shell's PTY is genuinely BORN at
     /// the daemon's fixed grid - the shell itself reports it via `stty size`.
     #[cfg(unix)]
@@ -6680,6 +6720,12 @@ mod tests {
         assert_eq!(session.size(), (cols, rows));
 
         // Ask the shell for its own size; `stty size` prints "rows cols".
+        // Liveness first - same cold-start exposure the cwd probe had.
+        assert!(
+            await_shell_live(&session).await,
+            "the shell never executed a sentinel command within 30s; scrollback: {:?}",
+            String::from_utf8_lossy(&session.scrollback_snapshot())
+        );
         session.write_input(b"stty size\n").unwrap();
         let want = format!("{rows} {cols}");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -6737,23 +6783,33 @@ mod tests {
 
         // The host never parses these bytes - we read the raw scrollback and look
         // for the path the shell printed, exactly as the size probe does.
-        session.write_input(b"pwd\n").unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        // Liveness first (see `await_shell_live`): `pwd` is only meaningful
+        // once the shell actually executes commands.
+        let live = await_shell_live(&session).await;
         let mut reported = false;
-        let mut text = String::new();
-        while tokio::time::Instant::now() < deadline {
-            text = String::from_utf8_lossy(&session.scrollback_snapshot()).into_owned();
-            if text.contains(&want) {
-                reported = true;
-                break;
+        let mut text = String::from_utf8_lossy(&session.scrollback_snapshot()).into_owned();
+        if live {
+            session.write_input(b"pwd\n").unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::time::Instant::now() < deadline {
+                text = String::from_utf8_lossy(&session.scrollback_snapshot()).into_owned();
+                if text.contains(&want) {
+                    reported = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // Kill BEFORE asserting. Panicking with the session still alive leaves its
         // blocking PTY reader running, the runtime then refuses to shut down, and
         // the failure surfaces as a HUNG test binary instead of a red test -
         // verified the hard way while checking this test could actually fail.
         mgr.kill(id).await;
+        assert!(
+            live,
+            "the shell never executed a sentinel command within 30s - it cannot \
+             be asked where it is; scrollback: {text:?}"
+        );
         assert!(
             reported,
             "the shell never reported {want:?} - a shell with no chosen directory \
@@ -6986,6 +7042,28 @@ mod tests {
         let (chunks, through, _rx) = session.delta_since_and_subscribe(1).unwrap();
         assert!(chunks.is_empty());
         assert_eq!(through, 1);
+    }
+
+    /// ARITHOFL-001 regression: `since` must not overflow on an absurd
+    /// cursor. `u64::MAX` lands in the aged-out branch (caller serves a full
+    /// snapshot); in a debug build the plain `+ 1` panicked here.
+    #[test]
+    fn ring_since_max_cursor_is_aged_out_without_overflow() {
+        let chunk = |seq: u64, bytes: &[u8]| {
+            Arc::new(OutputChunk {
+                seq,
+                bytes: Arc::new(bytes.to_vec()),
+            })
+        };
+        let mut ring = ScrollbackRing::default();
+        ring.push(chunk(1, b"one"), 4);
+        ring.push(chunk(2, b"two"), 4);
+        // Cap 4 < 6 bytes held: chunk 1 evicted, min_full_seq = 2.
+        assert!(ring.since(0).is_none(), "boundary before the evicted chunk");
+        assert_eq!(ring.since(1).unwrap().len(), 1);
+        // The overflow case: must be None (aged out -> full snapshot), never a
+        // panic in debug and never a wrapped comparison in release.
+        assert!(ring.since(u64::MAX).is_none());
     }
 
     fn option(id: &str, kind: PermissionOptionKind) -> PermissionOption {

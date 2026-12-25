@@ -86,6 +86,15 @@ CLAUDE.local.md
 .DS_Store
 Thumbs.db
 
+# Store-upload binaries and reviewer media - too large for git; the committed
+# SHA256SUMS.txt beside them records what was uploaded.
+packaging/play-store/**/*.apk
+packaging/play-store/**/*.aab
+packaging/play-store/reviewer-video/*.mp4
+
+# Local release-audit evidence (logs, pid files, UI dumps).
+/release-audit-*/
+
 # Keep private developer-agent workspaces out of public commits.
 /.agents/
 /.claude/

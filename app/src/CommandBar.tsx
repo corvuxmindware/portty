@@ -14,7 +14,8 @@ import { Icon } from "./Icon";
  * one command. A textarea would let a pasted three-line script fire three
  * commands from one tap, with no chance to read them first.
  *
- * Committing appends `\r` - a PTY's Enter is a carriage return, not `\n`.
+ * Committing appends `\r` - a PTY's Enter is a carriage return, not `\n`. How
+ * the line itself is sent: lib/composerLine.ts.
  *
  * Deliberately NOT here: a composer-local history. The KeyBar's up arrow already
  * sends `\x1b[A`, which is the *shell's* history - the real one, with the
@@ -22,6 +23,7 @@ import { Icon } from "./Icon";
  * and leave two different "last command"s a tap apart.
  */
 export function CommandBar(props: {
+  placeholder: string;
   value: string;
   onInput: (s: string) => void;
   /** Receives the composed line WITHOUT a trailing newline; the caller commits. */
@@ -36,6 +38,7 @@ export function CommandBar(props: {
   ref: (el: HTMLInputElement) => void;
 }) {
   const empty = () => !props.value.trim();
+  let composing = false;
 
   return (
     <div class="portty-cmdbar" role="group" aria-label="Command composer">
@@ -45,8 +48,8 @@ export function CommandBar(props: {
         type="text"
         value={props.value}
         onFocus={props.onFocus}
-        onBlur={props.onBlur}
-        placeholder="Type a command…"
+        onBlur={() => { composing = false; props.onBlur(); }}
+        placeholder={props.placeholder}
         // Every one of these off: a shell command is not prose. Autocorrect
         // rewriting `-rf` or capitalizing a path is the exact failure the
         // composer exists to prevent.
@@ -56,9 +59,11 @@ export function CommandBar(props: {
         spellcheck={false}
         enterkeyhint="send"
         aria-label="Command to send to the terminal"
+        onCompositionStart={() => { composing = true; }}
+        onCompositionEnd={() => { composing = false; }}
         onInput={(event) => props.onInput(event.currentTarget.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !event.isComposing && !composing && event.keyCode !== 229) {
             event.preventDefault(); // keep the newline out of the field
             props.onSubmit();
           }

@@ -13,7 +13,12 @@ const SOURCE_CODE_URL = "https://github.com/corvuxmindware/portty";
  * licences, and where the source code lives. Reached from the (i) button on the
  * home screen.
  */
-export function AboutScreen(props: { onBack: () => void; onLicences: () => void }) {
+export function AboutScreen(props: {
+  onBack: () => void;
+  onLicences: () => void;
+  /** Starts the built-in demo; absent while it is already on. */
+  onDemo?: () => void;
+}) {
   const [version, setVersion] = createSignal<string | null>(null);
   const [protocol, setProtocol] = createSignal<string | null>(null);
   const [linkError, setLinkError] = createSignal(false);
@@ -61,6 +66,14 @@ export function AboutScreen(props: { onBack: () => void; onLicences: () => void 
         </div>
 
         <div class="portty-card portty-about-links">
+          <Show when={props.onDemo}>
+            {(start) => (
+              <button type="button" class="portty-about-row" onClick={() => start()()}>
+                <span>Try the demo</span>
+                <Icon name="arrow-right" />
+              </button>
+            )}
+          </Show>
           <button type="button" class="portty-about-row" onClick={() => props.onLicences()}>
             <span>Open-source licences</span>
             <Icon name="arrow-right" />

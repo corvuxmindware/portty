@@ -97,6 +97,18 @@ impl EnvelopeCipher {
     /// Seal `plaintext` with a monotonic sequence plus 128 random nonce bits.
     /// Direction, sequence, and caller `aad` are authenticated, not encrypted.
     pub fn seal(&self, plaintext: &[u8], aad: &[u8]) -> SyncResult<SealedFrame> {
+        // Draw the random nonce half BEFORE taking a sequence number (SE-06):
+        // `open` accepts strictly consecutive sequences, so a number consumed
+        // by a seal that then fails would leave a permanent gap and reject
+        // every later frame of the session as a replay. With entropy drawn
+        // first, an RNG failure burns nothing.
+        let mut random = [0u8; 16];
+        // A partly-filled nonce would repeat under the same key, which is fatal
+        // for ChaCha20-Poly1305 - so entropy failure aborts the seal rather than
+        // shipping a frame. (`rand` 0.8 panicked here; 0.10 lets us type it.)
+        SysRng
+            .try_fill_bytes(&mut random)
+            .map_err(|_| CryptoError::Rng)?;
         let sequence = self.next_seal_sequence.fetch_add(1, Ordering::Relaxed);
         if sequence == u64::MAX {
             return Err(CryptoError::NonceExhausted.into());
@@ -104,12 +116,7 @@ impl EnvelopeCipher {
         let cipher = XChaCha20Poly1305::new((&self.seal_key.0).into());
         let mut nonce = [0u8; 24];
         nonce[..8].copy_from_slice(&sequence.to_be_bytes());
-        // A partly-filled nonce would repeat under the same key, which is fatal
-        // for ChaCha20-Poly1305 - so entropy failure aborts the seal rather than
-        // shipping a frame. (`rand` 0.8 panicked here; 0.10 lets us type it.)
-        SysRng
-            .try_fill_bytes(&mut nonce[8..])
-            .map_err(|_| CryptoError::Rng)?;
+        nonce[8..].copy_from_slice(&random);
         let bound_aad = envelope_aad(self.seal_aad, sequence, aad);
         let ciphertext = cipher
             .encrypt(
@@ -201,6 +208,24 @@ mod tests {
             .open(&sealed.nonce, &sealed.ciphertext, b"aad")
             .unwrap();
         assert_eq!(recovered, plaintext);
+    }
+
+    /// SE-06 pin: the nonce's sequence prefix counts successful seals one by
+    /// one, with no gaps (1-based; `last_open_sequence` starts at 0). `open`
+    /// rejects anything but `last + 1`, so a seal that consumed a number and
+    /// then failed would wedge the session - which is why `seal` draws its
+    /// entropy BEFORE taking a number.
+    #[test]
+    fn sealed_sequences_are_strictly_consecutive() {
+        let (client, server) = make_pair();
+        for expected in 1u64..=8 {
+            let sealed = client.seal(b"x", b"aad").unwrap();
+            let sequence = u64::from_be_bytes(sealed.nonce[..8].try_into().unwrap());
+            assert_eq!(sequence, expected);
+            server
+                .open(&sealed.nonce, &sealed.ciphertext, b"aad")
+                .unwrap();
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-type StateGroup = "Home" | "Pairing" | "Terminal" | "Agent" | "Security";
+type StateGroup = "Home" | "Demo" | "Pairing" | "Terminal" | "Agent" | "Security";
 type StateIcon = "home" | "host" | "pair" | "terminal" | "keys" | "agent" | "approval" | "lock" | "settings";
 
 interface PreviewState {
@@ -18,6 +18,46 @@ interface DevicePreset {
 }
 
 const states: PreviewState[] = [
+  {
+    id: "agent-permission-context",
+    group: "Agent",
+    name: "Approval with conversation context",
+    description: "Show conversation temporarily restores the feed while the pending approval stays visible. Expand approval review returns to the focused decision.",
+    icon: "approval",
+    sources: ["AgentView.tsx", "styles.css"],
+  },
+  {
+    id: "home-session-end-confirm",
+    group: "Home",
+    name: "End-session confirmation",
+    description: "A readable confirmation explains which session will stop on the computer. Keep session cancels without ending it.",
+    icon: "terminal",
+    sources: ["App.tsx", "styles.css"],
+  },
+  {
+    id: "terminal-draft",
+    group: "Terminal",
+    name: "Unsent terminal command",
+    description: "A local command draft, retained when leaving and reopening this exact host/session during the current connection.",
+    icon: "terminal",
+    sources: ["App.tsx", "CommandBar.tsx", "lib/sessionDrafts.ts"],
+  },
+  {
+    id: "agent-draft",
+    group: "Agent",
+    name: "Unsent agent message",
+    description: "A multiline local message draft. The real composer retains this text when returning to the same conversation.",
+    icon: "agent",
+    sources: ["AgentView.tsx", "lib/sessionDrafts.ts"],
+  },
+  {
+    id: "pair-invalid",
+    group: "Pairing",
+    name: "Incomplete setup code",
+    description: "An invalid pasted setup code gets a visible explanation linked to the field, while Pair stays disabled.",
+    icon: "pair",
+    sources: ["App.tsx"],
+  },
   {
     id: "home-connected",
     group: "Home",
@@ -55,9 +95,43 @@ const states: PreviewState[] = [
     group: "Home",
     name: "First run · no saved host",
     description:
-      "Nothing is paired yet, so Home says where the computer program comes from: the install command for Windows, macOS or Linux with a Copy button, the pairing steps, and a link to the setup guide. Pairing stays the primary action below.",
+      "Nothing is paired yet, so Home says what Portty is and where it runs: on the user's own computer, never on this device. It gives the four pairing steps and a link to the setup guide, and shows no install commands. Pairing stays the primary action below.",
     icon: "home",
-    sources: ["App.tsx:3689", "SetupHelp.tsx:77", "SetupHelp.css:11", "lib/setupHelp.ts:26"],
+    sources: ["App.tsx:3689", "SetupHelp.tsx:22", "SetupHelp.css:11"],
+  },
+  {
+    id: "demo-home",
+    group: "Demo",
+    name: "Demo · home",
+    description:
+      "The built-in demo, started with \"Try the demo\" on a first run. A sample computer stands in for a real one, one approval is already waiting, and the strip on every screen says it is a sample and holds the way out.",
+    icon: "home",
+    sources: ["Demo.tsx", "lib/demoHost.ts"],
+  },
+  {
+    id: "demo-terminal",
+    group: "Demo",
+    name: "Demo · terminal",
+    description: "Sample commands with written answers. Type help, npm test or top. Nothing is run.",
+    icon: "terminal",
+    sources: ["Demo.tsx", "lib/demoHost.ts"],
+  },
+  {
+    id: "demo-text",
+    group: "Demo",
+    name: "Demo · agent as text",
+    description: "A sample coding agent in a shared terminal, shown in the Text view with its question.",
+    icon: "terminal",
+    sources: ["lib/sampleAgentTerminal.ts", "ReaderView.tsx"],
+  },
+  {
+    id: "demo-agent",
+    group: "Demo",
+    name: "Demo · approval",
+    description:
+      "The sample coding agent asks to change a file, and after that to run the tests. The approval rules are the app's own.",
+    icon: "approval",
+    sources: ["Demo.tsx", "AgentView.tsx"],
   },
   {
     id: "home-agent-picker",
@@ -185,7 +259,7 @@ const states: PreviewState[] = [
     id: "terminal-fit",
     group: "Terminal",
     name: "Shell · fit to phone",
-    description: "The real xterm view, transfer and stream controls, local command composer, and current ten-key accessory row.",
+    description: "The real xterm view, transfer and stream controls, local command composer, and ten common keys in a touch-sized grid.",
     icon: "terminal",
     sources: ["App.tsx:2511", "KeyBar.tsx:198", "CommandBar.tsx:45", "styles.css:1037"],
   },
@@ -196,6 +270,50 @@ const states: PreviewState[] = [
     description: "The host's authoritative grid is preserved and the terminal can pan instead of changing the remote PTY size.",
     icon: "terminal",
     sources: ["App.tsx:2538", "App.tsx:2668", "styles.css:1105"],
+  },
+  {
+    id: "terminal-text",
+    group: "Terminal",
+    name: "Coding agent · as text",
+    description:
+      "A coding agent in a shared terminal, opened as text by itself: prompts, replies, diffs, and the unsent text in the laptop's input box. The laptop keeps its normal screen.",
+    icon: "terminal",
+    sources: ["ReaderView.tsx", "lib/readerDoc.ts", "lib/readerTerminal.ts"],
+  },
+  {
+    id: "terminal-text-ask",
+    group: "Terminal",
+    name: "Coding agent · asking",
+    description:
+      "The agent's question as options plus one Confirm. Picking moves the highlight on the laptop too; Confirm is refused if the question changed.",
+    icon: "terminal",
+    sources: ["ReaderView.tsx", "lib/menuGuard.ts", "App.tsx"],
+  },
+  {
+    id: "terminal-text-opencode",
+    group: "Terminal",
+    name: "OpenCode · as text",
+    description:
+      "A recorded OpenCode screen asking to edit a file. Its buttons stand in a row, so picking one sends left or right; the sidebar is folded away.",
+    icon: "terminal",
+    sources: ["ReaderView.tsx", "lib/readerBars.ts", "lib/fixtures/screens.ts"],
+  },
+  {
+    id: "terminal-text-codex",
+    group: "Terminal",
+    name: "Codex · as text",
+    description: "A recorded Codex screen asking to run a command, with its numbered answers as options.",
+    icon: "terminal",
+    sources: ["ReaderView.tsx", "lib/readerDoc.ts", "lib/fixtures/screens.ts"],
+  },
+  {
+    id: "terminal-text-app",
+    group: "Terminal",
+    name: "Any full-screen app · as text",
+    description:
+      "A program this app knows nothing about, after tapping Text: its panels one under the other, borders gone. It still reads single keys, so a tap brings up the keyboard.",
+    icon: "terminal",
+    sources: ["ReaderView.tsx", "lib/readerPanes.ts", "App.tsx"],
   },
   {
     id: "terminal-full-screen",
@@ -234,7 +352,7 @@ const states: PreviewState[] = [
     id: "terminal-transfer",
     group: "Terminal",
     name: "Download from host",
-    description: "An in-app transfer sheet replaces blocking browser prompts that mobile WebViews silently ignore.",
+    description: "An in-app transfer sheet replaces blocking browser prompts that mobile WebViews silently ignore. Not on iPhone, where the button is hidden: iOS lets no app write into the file its Save dialog makes.",
     icon: "terminal",
     sources: ["App.tsx:1677", "App.tsx:2625", "styles.css:746"],
   },
@@ -475,7 +593,7 @@ const tokenDefaults = [
   ["--red-300", "#fda4af", "Red text dim"],
 ] as const;
 
-const groups: StateGroup[] = ["Home", "Pairing", "Terminal", "Agent", "Security"];
+const groups: StateGroup[] = ["Home", "Demo", "Pairing", "Terminal", "Agent", "Security"];
 const root = document.documentElement;
 const phoneFrame = must<HTMLIFrameElement>("phone-frame");
 const stateList = must<HTMLElement>("state-list");
@@ -485,7 +603,9 @@ const canvas = must<HTMLElement>("preview-canvas");
 const tokenControls = must<HTMLElement>("token-controls");
 const search = must<HTMLInputElement>("state-search");
 
-let selected = states.find((item) => item.id === location.hash.slice(1)) ?? states[0];
+let selected = states.find((item) => item.id === location.hash.slice(1))
+  ?? states.find((item) => item.id === "home-connected")
+  ?? states[0];
 let deviceKey = deviceSelect.value;
 let fitZoom = true;
 let zoom = 0.72;

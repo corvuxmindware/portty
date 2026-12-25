@@ -16,6 +16,8 @@
 use std::future::Future;
 use std::io::ErrorKind;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use iroh::endpoint::{ConnectionError, ReadError, WriteError};
 use portty_transport::{
@@ -499,11 +501,20 @@ impl HandshakeFailure {
     }
 }
 
+/// How long the computer may take over one handshake message. A program that is
+/// stuck still keeps its link alive, so without this the attempt would never end,
+/// and no other could start.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Run the client handshake while counting what the computer sends, so a
 /// failure can tell "it closed the link before answering at all" (an older
 /// computer program, see `MaybeOldHost`) from a link that died later.
 ///
-/// `on_code` gets the comparison code on a first pair, exactly as
+/// Each reply must come within [`REPLY_TIMEOUT`], except once the comparison code
+/// is on screen: then the computer is waiting for a person, for as long as it
+/// chooses to.
+///
+/// `on_code` gets that code on a first pair, exactly as
 /// [`run_client_handshake_with`] gives it.
 pub(crate) async fn run_counted_handshake<T, F>(
     transport: &mut T,
@@ -514,26 +525,28 @@ where
     T: Transport<HandshakeMessage>,
     F: FnMut(&str),
 {
-    let mut code_shown = false;
+    let code_shown = AtomicBool::new(false);
     let mut counted = ReplyCounter {
         inner: transport,
         replies: 0,
+        code_shown: &code_shown,
     };
     let result = run_client_handshake_with(&mut counted, client, |code| {
-        code_shown = true;
+        code_shown.store(true, Ordering::Relaxed);
         on_code(code);
     })
     .await;
     let replies = counted.replies;
     result.map_err(|error| HandshakeFailure {
         error,
-        progress: Progress::of(replies, code_shown),
+        progress: Progress::of(replies, code_shown.load(Ordering::Relaxed)),
     })
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Passes every message through and counts the ones received.
+/// Passes every message through, counts the ones received, and stops waiting for
+/// one that takes longer than [`REPLY_TIMEOUT`].
 ///
 /// `Transport` is an `#[async_trait]` trait and the app does not depend on
 /// `async-trait` itself, so the three methods are written out in the form the
@@ -541,6 +554,7 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 struct ReplyCounter<'a, T> {
     inner: &'a mut T,
     replies: usize,
+    code_shown: &'a AtomicBool,
 }
 
 impl<T> Transport<HandshakeMessage> for ReplyCounter<'_, T>
@@ -567,7 +581,13 @@ where
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let message = self.inner.recv().await?;
+            let message = if self.code_shown.load(Ordering::Relaxed) {
+                self.inner.recv().await?
+            } else {
+                tokio::time::timeout(REPLY_TIMEOUT, self.inner.recv())
+                    .await
+                    .map_err(|_| std::io::Error::from(ErrorKind::TimedOut))??
+            };
             self.replies += 1;
             Ok(message)
         })
@@ -870,9 +890,12 @@ mod tests {
 
     // ── The counting wrapper, driven through the real handshake ──────────
 
-    /// A computer that answers from a script, then runs out.
+    /// A computer that answers from a script, then closes the link - or, with
+    /// `then_silent`, keeps it open and says nothing more.
+    #[derive(Default)]
     struct ScriptedHost {
         replies: VecDeque<Result<HandshakeMessage, TransportError>>,
+        then_silent: bool,
     }
 
     impl Transport<HandshakeMessage> for ScriptedHost {
@@ -896,9 +919,11 @@ mod tests {
             Self: 'async_trait,
         {
             Box::pin(async move {
-                self.replies
-                    .pop_front()
-                    .unwrap_or(Err(TransportError::Closed))
+                match self.replies.pop_front() {
+                    Some(reply) => reply,
+                    None if self.then_silent => std::future::pending().await,
+                    None => Err(TransportError::Closed),
+                }
             })
         }
 
@@ -942,9 +967,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_computer_that_never_answers_is_counted_as_no_reply() {
-        let mut host = ScriptedHost {
-            replies: VecDeque::new(),
-        };
+        let mut host = ScriptedHost::default();
         let failure = run_counted_handshake(&mut host, &mut resume(), |_| {})
             .await
             .err()
@@ -956,10 +979,51 @@ mod tests {
         );
     }
 
+    /// A stuck program keeps its link alive, so only a limit ends the attempt.
+    #[tokio::test(start_paused = true)]
+    async fn a_computer_that_goes_silent_is_a_lost_link_worth_retrying() {
+        for replies in [vec![], vec![Ok(challenge())]] {
+            let mut host = ScriptedHost {
+                replies: replies.into(),
+                then_silent: true,
+            };
+            let failure = tokio::time::timeout(
+                REPLY_TIMEOUT * 3,
+                run_counted_handshake(&mut host, &mut resume(), |_| {}),
+            )
+            .await
+            .expect("the attempt must end by itself")
+            .err()
+            .expect("nobody answered");
+            assert_eq!(
+                failure.describe(Attempt::Reconnect).kind,
+                ConnectErrorKind::Lost
+            );
+        }
+    }
+
+    /// Once the code is on screen the computer is waiting for a person.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_pair_waits_for_the_person_at_the_computer() {
+        let mut host = ScriptedHost {
+            replies: [Ok(challenge())].into(),
+            then_silent: true,
+        };
+        let mut shown = false;
+        let ended = tokio::time::timeout(
+            REPLY_TIMEOUT * 10,
+            run_counted_handshake(&mut host, &mut first_pair(), |_| shown = true),
+        )
+        .await;
+        assert!(ended.is_err(), "gave up while the code was on screen");
+        assert!(shown);
+    }
+
     #[tokio::test]
     async fn a_reconnect_that_dies_after_the_challenge_is_a_lost_link() {
         let mut host = ScriptedHost {
             replies: VecDeque::from([Ok(challenge())]),
+            ..Default::default()
         };
         let failure = run_counted_handshake(&mut host, &mut resume(), |_| {})
             .await
@@ -976,6 +1040,7 @@ mod tests {
     async fn a_first_pair_closed_while_the_code_is_shown_is_not_confirmed() {
         let mut host = ScriptedHost {
             replies: VecDeque::from([Ok(challenge())]),
+            ..Default::default()
         };
         let mut codes = Vec::new();
         let failure = run_counted_handshake(&mut host, &mut first_pair(), |code| {
@@ -1001,6 +1066,7 @@ mod tests {
                     reason: PairingFailure::Cancelled,
                 }),
             ]),
+            ..Default::default()
         };
         let failure = run_counted_handshake(&mut host, &mut first_pair(), |_| {})
             .await
@@ -1019,6 +1085,7 @@ mod tests {
             replies: VecDeque::from([Ok(HandshakeMessage::PairingFailed {
                 reason: PairingFailure::Revoked,
             })]),
+            ..Default::default()
         };
         let failure = run_counted_handshake(&mut host, &mut resume(), |_| {})
             .await

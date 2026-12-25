@@ -1,5 +1,8 @@
 #![no_main]
 
+// Unsafe-free by design; `forbid` so it stays that way (CARGOLINT-003).
+#![forbid(unsafe_code)]
+
 use libfuzzer_sys::fuzz_target;
 use portty_transport::{decode_ticket, decode_ticket_secret};
 

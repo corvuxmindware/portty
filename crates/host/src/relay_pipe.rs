@@ -209,7 +209,7 @@ where
             };
             // Mints fresh ticket/manual secrets (the startup banner's pair stops
             // working) and re-arms the window - read live by the accept path.
-            let fresh = p.reopen()?;
+            let fresh = p.reopen().await?;
             info!(
                 window_secs = fresh.window_secs,
                 "pairing window reopened with fresh credentials via `portty pair`"

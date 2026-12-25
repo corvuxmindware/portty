@@ -7,3 +7,7 @@
 # a fresh clone while working fine on the machine that wrote it.
 *.sh text eol=lf
 scripts/runner/Dockerfile text eol=lf
+
+# QA fixtures are byte-exact: fixture-manifest.json holds their SHA-256 hashes, so
+# autocrlf must never rewrite them on a Windows checkout.
+docs/qa/fixtures/** -text

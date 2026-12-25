@@ -11,10 +11,12 @@
 //!   crypto/      - pairing (PIN → session secret), envelope (XChaCha20-Poly1305),
 //!                  wordlist (diceware tables for the pairing phrase). Domain-separated (`portty-*`).
 //!   secure       - best-effort file-permission tightening for the identity at rest.
+//!   dns_fallback - system DNS first, public resolvers when it refuses n0's hostnames.
 //! ```
 
 pub mod credential_store;
 pub mod crypto;
+pub mod dns_fallback;
 pub mod error;
 pub mod frame;
 pub mod handshake;
@@ -35,8 +37,8 @@ pub use crypto::pairing::{
 };
 pub use error::{CryptoError, IdentityError, ProtocolError, SyncError, SyncResult, TransportError};
 pub use frame::{
-    read_frame, supports_protocol_version, validate_protocol_version, write_frame, MAX_FRAME_BYTES,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    read_frame, supports_protocol_version, validate_protocol_version, write_frame, FrameReader,
+    HANDSHAKE_MAX_FRAME_BYTES, MAX_FRAME_BYTES, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 pub use handshake::{
     derive_pair_material, derive_reconnect_token, ClientHandshake, HandshakeMessage, Outcome,

@@ -1932,11 +1932,17 @@ impl WindowsConsoleInput {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
 
+        // SAFETY: GetStdHandle only resolves this process's standard input
+        // handle and reads no memory we own; the returned raw handle is
+        // validated (non-null, not INVALID_HANDLE_VALUE) before any use.
         let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return None;
         }
         let mut original_mode = 0;
+        // SAFETY: `handle` is the validated stdin handle above (owned by Self
+        // for the process lifetime, never closed by us); `original_mode` is
+        // an initialized u32 out-slot the API writes into.
         if unsafe { GetConsoleMode(handle, &mut original_mode) } == 0 {
             return None;
         }
@@ -1952,15 +1958,23 @@ impl WindowsConsoleInput {
         };
 
         let mut raw_mode = 0;
+        // SAFETY: `self.handle` is the stdin handle `capture` validated for
+        // this process; `raw_mode` is an initialized out-slot.
         if unsafe { GetConsoleMode(self.handle, &mut raw_mode) } == 0 {
             return false;
         }
+        // SAFETY: same validated handle, and the mode value came from
+        // GetConsoleMode on that handle, so it is a valid console input mode.
         unsafe { SetConsoleMode(self.handle, raw_mode | ENABLE_VIRTUAL_TERMINAL_INPUT) != 0 }
     }
 
     fn restore(&self) {
         use windows_sys::Win32::System::Console::SetConsoleMode;
 
+        // SAFETY: `self.handle` is the validated stdin handle from `capture`
+        // and `original_mode` is the mode GetConsoleMode reported for that
+        // same handle, so restoring it is always valid. The handle belongs to
+        // the process and is never closed here.
         let _ = unsafe { SetConsoleMode(self.handle, self.original_mode) };
     }
 }
