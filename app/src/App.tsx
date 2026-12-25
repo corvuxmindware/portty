@@ -25,6 +25,7 @@ import { systemUi } from "./lib/systemUi";
 import { UNLOCKED_EVENT, type UnlockedDetail } from "./BiometricGate";
 import { reconnectNotice } from "./lib/reconnectNotice";
 import {
+  detectPlatform,
   friendlyError,
   worthRetrying,
   worthShowingAtLaunch,
@@ -53,11 +54,20 @@ import type { SessionInfo } from "./lib/portty";
 import { Icon } from "./Icon";
 import { KeyBar } from "./KeyBar";
 import { CommandBar } from "./CommandBar";
+import { ReaderView } from "./ReaderView";
+import { agentMessage, composerLine, ENTER_DELAY_MS } from "./lib/composerLine";
+import { MENU_SETTLE_MS, MenuGuard } from "./lib/menuGuard";
+import type { ReaderDoc, ReaderMenu } from "./lib/readerDoc";
+import { READER_SCROLLBACK, ReaderTerminal } from "./lib/readerTerminal";
 import { applyLatches, modifySequence } from "./lib/keys";
 import { installImeEditInput } from "./lib/imeInput";
+import { computerLabel } from "./lib/computerName";
+import { DEMO_HOST_ID, DEMO_UPLOAD_NAME } from "./lib/demoHost";
 import { QrScanner } from "./QrScanner";
 import { AgentView } from "./AgentView";
 import { SetupHelp } from "./SetupHelp";
+import { DemoOffer, DemoStrip } from "./Demo";
+import { SessionDrafts } from "./lib/sessionDrafts";
 import logo from "./assets/logo.png";
 import { AboutScreen, LicencesScreen } from "./About";
 
@@ -92,7 +102,7 @@ type View = "list" | "pair" | "terminal" | "agent" | "about" | "licences";
 
 // ── Rendering modes (fixed-size model) ─────────────────────────────────
 // The phone never resizes the host PTY. It renders around the PTY's
-// authoritative size (learned via the kind=2 size message) in one of two modes:
+// authoritative size (learned via the kind=2 size message) in one of three modes:
 //   - "fit":   xterm at phone dimensions; long lines soft-wrap readably. Right
 //              for shells / append-only streams; WRONG for anything that
 //              repaints with cursor math (full-screen apps, Ink TUIs).
@@ -100,7 +110,18 @@ type View = "list" | "pair" | "terminal" | "agent" | "about" | "licences";
 //              (pinch to zoom, pan to read). Cursor math is exact by
 //              construction. Default for agent sessions; also flipped to
 //              automatically while an app is on the alternate screen (vim…).
-type RenderMode = "fit" | "match";
+//   - "text":  no grid at all. The same bytes are parsed off-screen at the PTY's
+//              real size and shown as readable text (ReaderView.tsx). Right for
+//              coding agents, which are unreadable in "fit" and tiny in "match";
+//              these open in it by themselves. Any other full-screen app (vim,
+//              htop) can be read this way too, and still takes single keys.
+type RenderMode = "fit" | "match" | "text";
+
+/** Remembers whether agent screens should open as text without being asked:
+ *  "0" once the person has switched one away from it, "1" when they pick it. */
+const TEXT_MODE_AUTO_KEY = "portty:text-mode-auto";
+/** An agent must stay on screen this long before the view changes by itself. */
+const TEXT_MODE_AUTO_MS = 800;
 
 const BASE_FONT = 13;
 const MIN_FONT = 4;
@@ -189,8 +210,36 @@ function measureCellRatio(fontFamily: string): number {
 }
 
 export default function App() {
+  let dismissAgentLayer: (() => boolean) | null = null;
+  let appElement: HTMLDivElement | undefined;
   const [view, setView] = createSignal<View>("list");
+  createEffect(() => {
+    view();
+    let observer: ResizeObserver | undefined;
+    const measure = () => {
+      const header = [...(appElement?.querySelectorAll<HTMLElement>(".portty-header") ?? [])]
+        .find((element) => element.offsetHeight > 0);
+      if (header) appElement?.style.setProperty("--portty-header-bottom", `${header.getBoundingClientRect().bottom}px`);
+    };
+    const frame = requestAnimationFrame(() => {
+      measure();
+      observer = new ResizeObserver(measure);
+      appElement?.querySelectorAll(".portty-header").forEach((header) => observer?.observe(header));
+    });
+    window.addEventListener("resize", measure);
+    window.visualViewport?.addEventListener("resize", measure);
+    window.visualViewport?.addEventListener("scroll", measure);
+    onCleanup(() => {
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      window.visualViewport?.removeEventListener("resize", measure);
+      window.visualViewport?.removeEventListener("scroll", measure);
+    });
+  });
   const [paired, setPaired] = createSignal(false);
+  // The built-in demo is standing in for a computer (lib/demoHost.ts).
+  const [inDemo, setInDemo] = createSignal(false);
   const [ticket, setTicket] = createSignal("");
   // The comparison code the host asks a human to confirm. Set mid-handshake by
   // the `portty://pair-code` event and cleared when the attempt ends - it is a
@@ -225,6 +274,22 @@ export default function App() {
     }
     return t.startsWith("portty1:") || t.startsWith("portty3:");
   };
+  const pairingHint = () => {
+    const value = ticket().trim();
+    if (!value) return "Scan the QR code or paste the full setup code from portty pair.";
+    if (/^[0-9a-fA-F]{64}$/.test(value)) {
+      return canPair() ? "Ready to pair with this computer." : "Enter all six words from your computer to continue.";
+    }
+    return canPair() ? "Ready to pair with this computer." : "Paste the full setup code. It starts with portty1: or portty3:.";
+  };
+  let pairCodeElement: HTMLDivElement | undefined;
+  createEffect(() => {
+    if (!pairCode()) return;
+    requestAnimationFrame(() => {
+      pairCodeElement?.scrollIntoView({ block: "center" });
+      pairCodeElement?.focus({ preventScroll: true });
+    });
+  });
 
   /** The status pill only renders on the home header - a failure reported
    *  while the user is in the terminal or agent view would be invisible.
@@ -441,6 +506,118 @@ export default function App() {
   /** True when the terminal should render at the host's real grid. */
   const matchActive = () => renderMode() === "match" || altScreen();
 
+  // ── Text mode ── see lib/readerTerminal.ts for why it has its own xterm.
+  let reader: ReaderTerminal | undefined;
+  const [readerDoc, setReaderDoc] = createSignal<ReaderDoc | null>(null);
+  const menuGuard = new MenuGuard();
+  // A full-screen agent (Claude Code's alternate-screen renderer) shows panels
+  // that look like nothing in particular. Once an agent was recognised, stay in
+  // text until the program leaves the alternate screen, instead of flickering.
+  const [agentOnAltScreen, setAgentOnAltScreen] = createSignal(false);
+  /** Is the screen showing as text right now? */
+  const textActive = () => renderMode() === "text" && !attaching();
+  /** Text of a full-screen app that is not an agent: it reads single keys, so
+   *  typing goes straight to it and there is no message box. */
+  const textOfApp = () =>
+    textActive() && altScreen() && !agentOnAltScreen() && readerDoc()?.layout !== "agent";
+
+  const refreshReader = () => {
+    if (!reader) return;
+    const doc = reader.read();
+    menuGuard.observe(doc.menu, performance.now());
+    if (altScreen() && doc.layout === "agent") setAgentOnAltScreen(true);
+    setReaderDoc(doc);
+  };
+  const setMode = (id: number, mode: RenderMode) => {
+    setModeOverride((p) => new Map(p).set(id, mode));
+    pinchFont = null;
+    applyLayout();
+    if (mode === "text") refreshReader();
+  };
+
+  let agentSeenAt = 0;
+  let agentRecheck: number | undefined;
+  /** Open an agent's screen as text by itself, once per session, until the
+   *  person chooses a view. In Fit - the default for a shared terminal - its
+   *  redraws land on the wrong rows and the screen falls apart. */
+  const considerText = () => {
+    const id = activeId();
+    if (!reader || id == null || attaching() || modeOverride().has(id)) return;
+    if (localStorage.getItem(TEXT_MODE_AUTO_KEY) === "0") return;
+    const doc = reader.glance();
+    if (doc.layout !== "agent" || (doc.draft === null && !doc.menu)) {
+      agentSeenAt = 0;
+      return;
+    }
+    const now = performance.now();
+    if (agentSeenAt === 0) agentSeenAt = now;
+    if (now - agentSeenAt >= TEXT_MODE_AUTO_MS) {
+      setMode(id, "text");
+      showToast("Showing this as text - the Text button changes the view");
+      return;
+    }
+    // An idle agent draws nothing more, so ask again without waiting for it to.
+    window.clearTimeout(agentRecheck);
+    agentRecheck = window.setTimeout(considerText, TEXT_MODE_AUTO_MS);
+  };
+  const onReaderChange = () => {
+    if (view() !== "terminal") return;
+    if (renderMode() === "text") refreshReader();
+    else considerText();
+  };
+  /** Clear both terminals: another session, or this one is gone. */
+  const resetScreen = () => {
+    term?.reset();
+    scanner.reset();
+    reader?.reset();
+    menuGuard.observe(null, performance.now());
+    setReaderDoc(null);
+    setAgentOnAltScreen(false);
+    agentSeenAt = 0;
+    window.clearTimeout(agentRecheck);
+  };
+
+  /** Why a question cannot be answered now. Its keys would act on whatever is
+   *  on the laptop when they arrive, so an old picture must not be answered. */
+  const answerBlocked = (): string | null =>
+    linkHold()
+      ? "Reconnecting - answer once the link is back"
+      : paused()
+        ? "Live output is paused - resume it to answer"
+        : null;
+  /** Re-read the screen, and allow a tap only if it still shows what was tapped. */
+  const mayAnswer = (shown: ReaderMenu): boolean => {
+    if (answerBlocked()) return false;
+    const now = performance.now();
+    refreshReader();
+    const verdict = menuGuard.check(shown, readerDoc()?.menu ?? null, now);
+    if (verdict === "gone") showToast("Already answered on the computer");
+    if (verdict === "changed") showToast("This changed just now - check it again");
+    if (verdict === "settling") {
+      showToast("New question - read it, then tap again");
+      window.setTimeout(refreshReader, MENU_SETTLE_MS);
+    }
+    return verdict === "ok";
+  };
+  const pickOption = (menu: ReaderMenu, steps: number) => {
+    if (steps === 0 || !mayAnswer(menu)) return;
+    const arrow = scanner.appCursorMode() ? "\x1bO" : "\x1b[";
+    const [back, on] = menu.sideways ? ["D", "C"] : ["A", "B"];
+    sendInput(`${arrow}${steps < 0 ? back : on}`.repeat(Math.abs(steps)));
+    menuGuard.moved(performance.now());
+  };
+  const confirmOption = (menu: ReaderMenu) => {
+    if (!mayAnswer(menu)) return;
+    sendInput("\r");
+    menuGuard.confirmed(performance.now());
+  };
+  /** On to the next of several questions, leaving this one as it is. */
+  const nextQuestion = (menu: ReaderMenu) => {
+    if (!mayAnswer(menu)) return;
+    sendInput("\t");
+    menuGuard.confirmed(performance.now());
+  };
+
   /**
    * Keep xterm's local cursor semantics aligned with its rendering grid. In
    * fit mode the phone can soft-wrap before the authoritative host PTY does;
@@ -552,6 +729,8 @@ export default function App() {
   // True while a disconnect was user-initiated from the home screen -
   // suppresses auto-reconnect.
   let manualDisconnect = false;
+  // The user ended the last link and has not asked for another since.
+  let stayDisconnected = false;
   // True for the whole duration of a deliberate pair/reconnect. It gates the JS
   // side to a single in-flight connection op (the Rust core enforces this too)
   // and, crucially, makes the self-induced `disconnect()` those ops issue NOT
@@ -645,6 +824,8 @@ export default function App() {
       // ScreenReset: a fresh snapshot follows; any alt-screen state died with
       // the old content (the snapshot re-establishes it if still active).
       term?.reset();
+      reader?.reset();
+      setAgentOnAltScreen(false);
       syncLocalDisplayMode();
       scanner.reset();
       setMouseMode(false);
@@ -664,6 +845,7 @@ export default function App() {
     // ordered queue, so the screen never races itself.
     const erase = echo.onOutput(plain, performance.now());
     if (erase) term.write(erase);
+    reader?.write(data); // authoritative bytes only, never the provisional echo
     setEchoLatency(echo.stats().rttMs);
     for (const seg of scanner.scan(data)) {
       const alt = seg.alt;
@@ -675,6 +857,7 @@ export default function App() {
         // point, so the full-screen app's first paint parses at the right grid.
         term.write(seg.bytes, () => {
           setAltScreen(alt);
+          if (!alt) setAgentOnAltScreen(false);
           applyLayout();
         });
       }
@@ -692,7 +875,10 @@ export default function App() {
       m.set(id, { cols, rows });
       return m;
     });
-    if (id === activeId()) applyLayout();
+    if (id === activeId()) {
+      reader?.resize(cols, rows);
+      applyLayout();
+    }
   };
 
   /** Force the soft keyboard open by focusing xterm's hidden textarea. On Android
@@ -733,6 +919,12 @@ export default function App() {
   // ── Command composer ── see CommandBar.tsx for why the line is composed
   // locally instead of typed straight into the PTY.
   const [draft, setDraft] = createSignal("");
+  const sessionDrafts = new SessionDrafts();
+  let terminalDraft = sessionDrafts.forSession("unpaired", 0, "terminal");
+  const changeTerminalDraft = (text: string) => {
+    setDraft(text);
+    terminalDraft.write(text);
+  };
   let draftEl: HTMLInputElement | undefined;
   /**
    * Which surface the user last aimed input at.
@@ -754,7 +946,9 @@ export default function App() {
   // lines, so the row would be dead weight exactly where the grid is tightest.
   // (Claude Code and friends render into the NORMAL buffer, so the composer
   // stays up for them - which is the case it was built for.)
-  const commandBarVisible = () => !altScreen();
+  // An agent shown as text always reads messages, so there it stays up even on
+  // the alternate screen.
+  const commandBarVisible = () => !altScreen() || (textActive() && !textOfApp());
   // The KeyBar's expandable panel. Owned here because opening it changes the
   // terminal's height and so needs the same refit the select bar does.
   const [keysExpanded, setKeysExpanded] = createSignal(false);
@@ -762,11 +956,47 @@ export default function App() {
     setKeysExpanded((v) => !v);
     refitAfterBarToggle();
   };
+  /** Press Enter on a message that is now in the agent's input box. */
+  const submitToAgent = (id: number) => {
+    enterTimer = undefined;
+    if (activeId() !== id) return;
+    // Enter would answer a question that came up in between.
+    if (reader?.glance().menu) {
+      showToast("A question came up - your message waits in the input box");
+      return;
+    }
+    sendInput("\r");
+  };
+  let enterTimer: number | undefined;
   const submitDraft = () => {
     const line = draft().trim();
-    if (!line) return;
-    sendInput(`${line}\r`);
-    setDraft("");
+    // The previous message's Enter is still on its way.
+    if (!line || enterTimer !== undefined) return;
+    let gap = "";
+    if (textActive()) {
+      refreshReader();
+      // It lands right after what is already in the laptop's input box.
+      if (readerDoc()?.draft) gap = " ";
+      if (readerDoc()?.menu) {
+        // A menu reads single keys: a message starting with "2" would pick
+        // option 2. Answer first; 1:1 still types into it directly.
+        showToast("Answer the question first, then send your message");
+        return;
+      }
+      if (altScreen() && readerDoc()?.layout === "agent" && readerDoc()?.draft === null) {
+        // A page of the agent's own, such as its status: every letter is a key there.
+        showToast("Press Esc first, then send your message");
+        return;
+      }
+    }
+    const pasteMode = term?.modes.bracketedPasteMode ?? false;
+    const id = activeId();
+    // Whatever the view: an agent's input box is not a shell's line.
+    if (id != null && reader && reader.glance().draft !== null) {
+      sendInput(agentMessage(gap + line, pasteMode));
+      enterTimer = window.setTimeout(() => submitToAgent(id), ENTER_DELAY_MS);
+    } else sendInput(composerLine(gap + line, pasteMode));
+    changeTerminalDraft("");
   };
   // Showing/hiding the row changes the terminal's height. altScreen already
   // calls applyLayout synchronously at the write callback - that runs before
@@ -824,14 +1054,14 @@ export default function App() {
     // possible target; now sending straight to the PTY while the user is mid-
     // compose would fire the clipboard at the shell behind a field they were
     // still editing.
-    if (inputTarget() === "composer" && draftEl) {
+    if ((inputTarget() === "composer" || textActive()) && !textOfApp() && draftEl) {
       // Newlines flattened to spaces: the field is one command by construction
       // (see CommandBar.tsx), and a pasted script must not become N commands.
       const flat = text.replace(/\r?\n/g, " ");
       const start = draftEl.selectionStart ?? draftEl.value.length;
       const end = draftEl.selectionEnd ?? start;
       const next = draftEl.value.slice(0, start) + flat + draftEl.value.slice(end);
-      setDraft(next);
+      changeTerminalDraft(next);
       draftEl.focus();
       const caret = start + flat.length;
       draftEl.setSelectionRange(caret, caret);
@@ -916,6 +1146,7 @@ export default function App() {
   /** The keyboard button is a TOGGLE, not a summon: the same button puts the keyboard away. */
   const toggleKeyboard = () => {
     if (keyboardUp()) blurTerm();
+    else if (textActive() && !textOfApp()) draftEl?.focus();
     else focusTerm();
   };
   /**
@@ -1058,6 +1289,10 @@ export default function App() {
         selectionBackground: "rgba(149, 194, 71, 0.3)",
       },
     });
+    reader ??= new ReaderTerminal(
+      new Terminal({ cols: 160, rows: 48, scrollback: READER_SCROLLBACK }),
+      onReaderChange,
+    );
     fit = new FitAddon();
     term.loadAddon(fit);
     term.open(termEl);
@@ -1341,17 +1576,14 @@ export default function App() {
     setAttaching(true);
     window.setTimeout(() => setAttaching(false), 8000);
     ensureTerm();
-    term?.reset();
-    scanner.reset();
+    resetScreen();
     // Echo confidence/RTT earned on one session must not prime prediction on
     // another (and a stale `predicted` would erase into the fresh screen).
     echo.reset();
     recentOutput = "";
     sensitivePrompt = false;
-    // An uncommitted draft belongs to the session it was typed for. Carrying it
-    // across an attach would leave a command aimed at one host sitting one tap
-    // from Send on another.
-    setDraft("");
+    terminalDraft = sessionDrafts.forSession(policyHost(), id, "terminal");
+    setDraft(terminalDraft.read());
     setInputTarget("terminal");
     // A modifier armed against the old session must not fire into the new one.
     clearLatches();
@@ -1396,7 +1628,8 @@ export default function App() {
     // off screen, and neither OS shows a permission dialog to a backgrounded
     // app, so the prompt would never appear and every banner would be dropped.
     // Cached per session, so re-entering an agent does not re-ask.
-    void ensureNotificationPermission().then((outcome) => {
+    // Not in the demo: its agent never calls anyone back.
+    if (!inDemo()) void ensureNotificationPermission().then((outcome) => {
       if (outcome === "denied") {
         setStatus(
           "Notifications are off, so approvals will only show while Portty is open. Turn them on in your phone's Settings.",
@@ -1422,15 +1655,19 @@ export default function App() {
   const toggleMode = () => {
     const id = activeId();
     if (id == null) return;
-    const next: RenderMode = renderMode() === "match" ? "fit" : "match";
-    setModeOverride((p) => {
-      const m = new Map(p);
-      m.set(id, next);
-      return m;
-    });
-    pinchFont = null;
-    applyLayout();
+    // Fit and 1:1 are the same thing while an app owns the whole screen.
+    const next: RenderMode =
+      renderMode() === "text" ? "match" : renderMode() === "fit" || altScreen() ? "text" : "fit";
+    // Leaving or picking Text on an agent's screen is a choice about agents, so
+    // the next one opens the same way. On a shell it says nothing about them.
+    if (reader?.glance().layout === "agent" && (next === "text" || renderMode() === "text")) {
+      localStorage.setItem(TEXT_MODE_AUTO_KEY, next === "text" ? "1" : "0");
+    }
+    setMode(id, next);
   };
+  /** What the mode button says: the view actually on screen. */
+  const modeLabel = () =>
+    textActive() ? "Text" : renderMode() === "fit" ? "Fit" : "1:1";
 
   /** Leave the terminal and go back to the session list (stay connected). */
   const backToList = () => {
@@ -1725,6 +1962,10 @@ export default function App() {
    *  disagree with what the switcher shows. Per host, so switching machines
    *  switches the default with it. */
   const savedHost = () => hostList().find((h) => h.id === policyHost());
+  // Where every terminal, agent and command lives. Named next to each action so
+  // it is never implied: this app only shows and controls a session that runs
+  // on the computer.
+  const computerName = () => computerLabel(savedHost());
   const hostDefaultDir = () => savedHost()?.default_dir ?? "";
   /** Which root the default is relative to. Absent means the workspace, which is
    *  also what every pre-v10 stored default meant. */
@@ -1844,7 +2085,7 @@ export default function App() {
   const openPickerAtDefault = async () => {
     const preferred = hostDefaultDir();
     const root = hostDefaultRoot();
-    if ((preferred === "" && root === "workspace") || (await browseDir(preferred, root))) return;
+    if (await browseDir(preferred, root)) return;
     // Workspace root FIRST, then the message: `browseDir` clears the error slot as
     // it starts, so telling the user before falling back would wipe what we said.
     // The fallback is always the workspace, since the saved root itself may be the
@@ -1913,7 +2154,7 @@ export default function App() {
     <>
       <div class="portty-dir-path" aria-live="polite">
         <Icon name="host" class="portty-btn-icon" />
-        <span class="portty-dir-path-text">{dirRel() === "" ? "workspace root" : dirRel()}</span>
+        <span class="portty-dir-path-text">{ROOT_LABEL[dirRoot()]}{dirRel() ? ` / ${dirRel()}` : " root"}</span>
         {props.trailing}
       </div>
       {props.caption}
@@ -2094,6 +2335,9 @@ export default function App() {
    * (see maybeAutoApprove). Called at the START of any connect op so replayed
    * cards can never be evaluated under the PREVIOUS host's policy. */
   const resetPolicyToLoading = () => {
+    // Session ids can change across reconnects/restarts. Navigation drafts are
+    // deliberately retained only within the current connection.
+    sessionDrafts.clear();
     setPolicyHost("unpaired");
     setPolicy(DEFAULT_POLICY);
   };
@@ -2211,6 +2455,7 @@ export default function App() {
   const [transferPath, setTransferPath] = createSignal("");
   const [transferOutside, setTransferOutside] = createSignal(false);
 
+  const canDownload = detectPlatform() !== "ios";
   const startDownload = () => {
     setTransferPath("");
     setTransferOutside(false);
@@ -2218,7 +2463,10 @@ export default function App() {
   };
 
   const startUpload = async () => {
-    const localPath = await systemUi.run(() => open({ multiple: false, directory: false }));
+    // The demo sends nothing, so it never asks for one of the person's own files.
+    const localPath = inDemo()
+      ? DEMO_UPLOAD_NAME
+      : await systemUi.run(() => open({ multiple: false, directory: false }));
     if (typeof localPath !== "string") return;
     // Android returns a `content://` document, whose last segment is an opaque
     // id such as `document%3A83`, and iOS a `file://` URL, whose name is escaped
@@ -2318,11 +2566,16 @@ export default function App() {
       // it should background the app (handled by returning false), never count
       // as an unlock. BiometricGate owns this flag.
       if (w.__porttyLocked) return false;
-      // 1) Transient overlays first (topmost UI).
-      if (transferSheet()) {
-        setTransferSheet(null);
-        return true;
+      if (transferSheet()) { setTransferSheet(null); return true; }
+      if (view() === "list" && armedKillId() != null) { setArmedKillId(null); return true; }
+      if (view() === "agent" && dismissAgentLayer?.()) return true;
+      if (view() === "terminal") {
+        if (termMenu()) { setTermMenu(false); setArmedKillId(null); return true; }
+        if (keysExpanded()) { setKeysExpanded(false); refitAfterBarToggle(); return true; }
+        if (selectMode()) { exitSelectMode(); return true; }
       }
+      if (view() === "pair" && scanning()) { setScanning(false); return true; }
+      // 1) Transient overlays first (topmost UI).
       if (showAgentPicker()) {
         setShowAgentPicker(false);
         return true;
@@ -2422,7 +2675,11 @@ export default function App() {
    *  session than the one whose actions it lists. */
   const [termMenu, setTermMenu] = createSignal(false);
   createEffect(
-    on([view, activeId], () => setTermMenu(false), { defer: true }),
+    on([view, activeId], () => {
+      setTermMenu(false);
+      setArmedKillId(null);
+      window.clearTimeout(armedKillTimer);
+    }, { defer: true }),
   );
   const killWithConfirm = (id: number) => {
     if (armedKillId() === id) {
@@ -2443,7 +2700,7 @@ export default function App() {
     } else {
       setArmedKillId(id);
       window.clearTimeout(armedKillTimer);
-      armedKillTimer = window.setTimeout(() => setArmedKillId(null), 3500);
+      armedKillTimer = window.setTimeout(() => setArmedKillId(null), 30_000);
     }
   };
 
@@ -2483,8 +2740,7 @@ export default function App() {
         setPaused(false);
         setSessions([]);
         setActiveId(null);
-        term?.reset();
-        scanner.reset();
+        resetScreen();
         setStatus(
           removal.remote_revoked
             ? "Removed. This phone and the computer are no longer paired."
@@ -2578,8 +2834,7 @@ export default function App() {
       setPaused(false);
       setSessions([]);
       setActiveId(null);
-      term?.reset();
-      scanner.reset();
+      resetScreen();
     }
     setStatus(
       failures
@@ -2615,8 +2870,7 @@ export default function App() {
     // survive into the next one.
     setShowTerminalPicker(false);
     pinchFont = null;
-    term?.reset();
-    scanner.reset();
+    resetScreen();
     echo.reset();
     autoDecided = new Set();
     resetPolicyToLoading();
@@ -2636,6 +2890,7 @@ export default function App() {
     // scheduled auto-retry - a stale timer firing later must not fight this op,
     // and a stuck manualDisconnect must not suppress future auto-reconnects.
     manualDisconnect = false;
+    stayDisconnected = false;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     setProblem(null);
     setStatus("Connecting…");
@@ -2679,6 +2934,7 @@ export default function App() {
     setConnecting(true);
     // See doPair: consume disconnect intent + cancel any scheduled auto-retry.
     manualDisconnect = false;
+    stayDisconnected = false;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     setProblem(null);
     setStatus("Connecting to your computer…");
@@ -2700,6 +2956,39 @@ export default function App() {
     } finally {
       setConnecting(false);
     }
+  };
+
+  /** Try the app without a computer. The demo takes the computer's place behind
+   *  every command and event, so from here on it is an ordinary connection. A real
+   *  link is dropped meanwhile (its sessions keep running) and comes back after. */
+  let linkedBeforeDemo = false;
+  const startDemo = async () => {
+    if (inDemo() || connecting()) return;
+    linkedBeforeDemo = paired();
+    // Rules left by a demo that was cut off must not answer this one's questions.
+    localStorage.removeItem(policyKey(DEMO_HOST_ID));
+    await portty.startDemo();
+    setInDemo(true);
+    setHostList(await portty.listHosts());
+    await doReconnect(DEMO_HOST_ID);
+  };
+
+  /** Back to the real app, exactly as it was: nothing of the demo is kept. */
+  const leaveDemo = async (next: View = "list") => {
+    if (!inDemo()) return;
+    forgetHostStorage(DEMO_HOST_ID);
+    portty.stopDemo();
+    setInDemo(false);
+    resetForHostChange();
+    setDecisionLog([]);
+    setTransferSheet(null);
+    setTransferStatus("");
+    setTransferFailure(null);
+    setProblem(null);
+    setStatus("Not connected");
+    setView(next);
+    setHostList(await portty.listHosts().catch(() => []));
+    if (linkedBeforeDemo && next === "list") void doReconnect();
   };
 
   /** Auto-reconnect after a silent drop (phone dozed, host restarted, Wi-Fi
@@ -2763,7 +3052,7 @@ export default function App() {
           ) {
             // Leave it the way a session that ends under the user does
             // (`onRemoved`): clear the stale screen, back to the list.
-            term?.reset();
+            resetScreen();
             setActiveId(null);
             setView("list");
           }
@@ -2836,6 +3125,7 @@ export default function App() {
     if (connecting()) return;
     setPaired(false);
     disconnectedAt = Date.now();
+    stayDisconnected = manualDisconnect;
     setPaused(false);
     setSessions([]);
     // Drop pending approval cards: a tap on a dead link resolves nothing,
@@ -2911,6 +3201,8 @@ export default function App() {
     );
     unlistens.push(
       await portty.onRemoved((id) => {
+        sessionDrafts.forSession(policyHost(), id, "terminal").write("");
+        sessionDrafts.forSession(policyHost(), id, "agent").write("");
         setSessions((p) => p.filter((s) => s.id !== id));
         // Drop per-session render state so the maps don't grow unbounded.
         setHostSizes((p) => {
@@ -2944,7 +3236,7 @@ export default function App() {
           // it. Also clear the stale xterm buffer so nothing old flashes on
           // the next attach.
           void portty.detach();
-          term?.reset();
+          resetScreen();
           setActiveId(null);
           if (view() === "terminal" || view() === "agent") setView("list");
         }
@@ -2978,10 +3270,12 @@ export default function App() {
         // Deliberately AFTER the auto-approve check above, so a request policy
         // already answered never buzzes a pocket. Fire-and-forget - a failed
         // notification must not interfere with answering the card.
-        void notifyPendingApproval({
-          appVisible: appIsVisible(),
-          pendingCount: permissions().length,
-        });
+        if (!inDemo()) {
+          void notifyPendingApproval({
+            appVisible: appIsVisible(),
+            pendingCount: permissions().length,
+          });
+        }
         // Push is only a doorbell; after launch/reconnect the host replays its
         // queued card. Open that agent directly so the card is on screen - but
         // ONLY when a notification tap actually brought us forward. Otherwise
@@ -3085,8 +3379,7 @@ export default function App() {
         // Pair ended - drop any pending approval cards for the dead pairing.
         setPermissions([]);
         setActiveId(null);
-        term?.reset();
-        scanner.reset();
+        resetScreen();
         setStatus("Not connected");
         setProblem(friendlyError("pair revoked by the computer", "reconnect"));
         if (view() === "terminal" || view() === "agent") setView("list");
@@ -3188,10 +3481,24 @@ export default function App() {
       void linkGuard.verify(view() === "terminal" ? activeId() : null);
     };
     window.addEventListener(UNLOCKED_EVENT, onUnlocked);
+    // The phone has a network again (Wi-Fi back, flight mode off). Connect now
+    // rather than wait out the backoff - or, once the tries have run out, wait
+    // for a tap. In the background the return to the app does it.
+    const onNetworkBack = () => {
+      if (paired() || connecting() || stayDisconnected || hostList().length === 0) return;
+      if (document.visibilityState === "hidden") return;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectAttempt = 0;
+      void tryAutoReconnect();
+    };
+    window.addEventListener("online", onNetworkBack);
     onCleanup(() => {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener(UNLOCKED_EVENT, onUnlocked);
+      window.removeEventListener("online", onNetworkBack);
       window.removeEventListener("resize", onWinResize);
+      window.clearTimeout(agentRecheck);
+      reader?.dispose();
       const ta = termTextarea();
       ta?.removeEventListener("focus", onTaFocus);
       ta?.removeEventListener("blur", onTaBlur);
@@ -3230,9 +3537,17 @@ export default function App() {
 
   return (
     <div
+      ref={appElement}
       class="portty-app flex h-full flex-col text-neutral-200"
-      classList={{ "portty-app--term": view() === "terminal" || view() === "agent" }}
+      classList={{
+        "portty-app--term": view() === "terminal" || view() === "agent",
+        "portty-app--demo": inDemo(),
+      }}
     >
+      {/* On every screen, so a sample is never mistaken for a real computer. */}
+      <Show when={inDemo()}>
+        <DemoStrip onLeave={() => void leaveDemo()} />
+      </Show>
       <Show when={reconnectToast()}>
         <div class="portty-reconnect-toast" role="status">
           {reconnectToast()}
@@ -3247,13 +3562,13 @@ export default function App() {
       </Show>
       {/* Status changes are only visible in the home header's pill; away from
           home they'd vanish - surface them as a transient toast instead. */}
-      <Show when={statusToast() && !showsStatusInline(view()) && !inputNotice()}>
+      <Show when={statusToast() && !showsStatusInline(view()) && !inputNotice() && !linkHold()}>
         <div class="portty-reconnect-toast portty-status-toast">{statusToast()}</div>
       </Show>
       {/* ── TERMINAL ── always mounted so xterm survives view switches; hidden
           (display:none) unless we're viewing it. */}
-      <div class={view() === "terminal" ? "flex h-full flex-col" : "hidden"}>
-        <header class="portty-header">
+      <div class={view() === "terminal" ? "flex h-full flex-col" : "hidden"} classList={{ "portty-terminal--transfer": !!transferSheet() }}>
+        <header class="portty-header portty-terminal-header">
           <button
             class="portty-icon-btn"
             onClick={backToList}
@@ -3262,8 +3577,11 @@ export default function App() {
           >
             <Icon name="arrow-left" />
           </button>
-          <span class="portty-header-title truncate">
-            {sessions().find((s) => s.id === activeId())?.title ?? "terminal"}
+          <span class="portty-agent-identity portty-terminal-identity">
+            <span class="portty-header-title truncate">
+              {sessions().find((s) => s.id === activeId())?.title ?? "terminal"}
+            </span>
+            <span class="portty-agent-host">Running on {computerName()}</span>
           </span>
           {/* Perceived keystroke latency (echo round-trip EWMA) - the same
               measurement that gates predictive echo, surfaced for LAN vs LTE
@@ -3277,35 +3595,44 @@ export default function App() {
             </span>
           </Show>
           <div class="portty-header-actions">
-            {/* Fit ↔ match toggle. Match ("1:1") renders the host's real grid -
-                required for full-screen apps and Ink TUIs (Claude Code); fit
-                soft-wraps at phone width for comfortable log reading. While an
-                app is on the alternate screen the view matches automatically. */}
+            {/* Fit → Text → 1:1. Fit soft-wraps at phone width for comfortable
+                log reading; Text shows a coding agent as a conversation; 1:1
+                renders the host's real grid, which full-screen apps (vim, htop)
+                need and get automatically. */}
             <button
               class="portty-icon-btn portty-mode-btn"
               disabled={activeId() == null}
               onClick={toggleMode}
               title={
-                renderMode() === "match"
-                  ? "Matching the host's terminal width - tap to fit to phone"
-                  : "Fitting to phone width - tap to match the host's terminal"
+                modeLabel() === "Fit"
+                  ? "Fitting to phone width - tap to show as text"
+                  : modeLabel() === "Text"
+                    ? "Showing as text - tap to match the host's terminal"
+                    : "Matching the host's terminal width - tap to fit to phone"
               }
               aria-label={
-                renderMode() === "match"
-                  ? "Switch to fit-to-phone width"
-                  : "Switch to match host terminal width"
+                modeLabel() === "Fit"
+                  ? "Fit to phone. Switch to text view"
+                  : modeLabel() === "Text"
+                    ? "Text view. Switch to match host terminal width"
+                    : "Matching host terminal width. Switch to fit to phone"
               }
             >
-              {renderMode() === "match" ? "1:1" : "Fit"}
+              {modeLabel()}
             </button>
-            <button
-              class="portty-icon-btn"
-              onClick={() => void startDownload()}
-              title="Download from host"
-              aria-label="Download a file from the host"
-            >
-              <Icon name="download" />
-            </button>
+            {/* Not on iOS: the core refuses every download there, because iOS lets
+                no app write into the file its Save dialog makes (local_files.rs).
+                A button that can only fail is worse than none. */}
+            <Show when={canDownload}>
+              <button
+                class="portty-icon-btn"
+                onClick={() => void startDownload()}
+                title="Download from host"
+                aria-label="Download a file from the host"
+              >
+                <Icon name="download" />
+              </button>
+            </Show>
             <button
               class="portty-icon-btn"
               classList={{ "portty-kb-on": keyboardUp() }}
@@ -3488,9 +3815,15 @@ export default function App() {
           )}
         </Show>
 
+        <div class="relative isolate flex min-h-0 flex-1 flex-col">
         <div
-          class="portty-term-zoom relative flex-1 p-1"
+          class="portty-term-zoom relative min-h-0 flex-1 p-1"
           classList={{
+            // Text mode lies on top. Hidden, not unmounted: it keeps its size
+            // for the switch back, and still takes scroll events for the app.
+            // A hidden field cannot take the keyboard, so for an app that reads
+            // single keys it is only covered.
+            invisible: textActive() && !textOfApp(),
             "overflow-hidden": !matchActive(),
             "portty-term-pan": matchActive(),
             // Open a pan axis only where the grid actually overflows; otherwise
@@ -3526,7 +3859,11 @@ export default function App() {
               scroll the LOCAL buffer only. stopPropagation on pointerdown keeps a
               tap here from bubbling to the terminal focus handler (which would
               yank the keyboard up). */}
-          <div class="portty-scroll-ctl" onPointerDown={(e) => e.stopPropagation()}>
+          <div
+            class="portty-scroll-ctl"
+            classList={{ invisible: textActive() }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
             <button
               class="portty-icon-btn"
               onClick={() => scrollTermPages(-1)}
@@ -3552,6 +3889,27 @@ export default function App() {
               <Icon name="scroll-bottom" />
             </button>
           </div>
+        </div>
+
+        <Show when={textActive()}>
+          <ReaderView
+            doc={readerDoc()}
+            fullScreen={altScreen()}
+            blocked={answerBlocked()}
+            onPick={(menu, option) => pickOption(menu, option.steps)}
+            onConfirm={confirmOption}
+            onNext={nextQuestion}
+            onType={textOfApp() ? focusTerm : undefined}
+            onEarlier={() => {
+              reader?.showEarlier();
+              refreshReader();
+            }}
+            // The keys, not a wheel turn: that is a few lines at most, and a
+            // program without mouse support gets it as an arrow key, which in
+            // Codex brings back the previous message instead of scrolling.
+            onPage={(direction) => sendInput(direction < 0 ? "\x1b[5~" : "\x1b[6~")}
+          />
+        </Show>
         </div>
 
         {/* Select-mode bar: docked BETWEEN the terminal and the KeyBar - never
@@ -3583,8 +3941,14 @@ export default function App() {
         </Show>
         <Show when={commandBarVisible()}>
           <CommandBar
+            placeholder={
+              // Not merely "an agent was here": after it quits this is a shell again.
+              textActive() && (altScreen() || readerDoc()?.draft != null || readerDoc()?.menu)
+                ? "Type a message…"
+                : "Type a command…"
+            }
             value={draft()}
-            onInput={setDraft}
+            onInput={changeTerminalDraft}
             onSubmit={submitDraft}
             onFocus={focusComposer}
             onBlur={() => setComposerFocused(false)}
@@ -3598,7 +3962,12 @@ export default function App() {
           alt={alt()}
           onToggleAlt={() => setAlt((a) => !a)}
           selectMode={selectMode()}
-          onToggleSelect={() => (selectMode() ? exitSelectMode() : enterSelectMode())}
+          onToggleSelect={() => {
+            // Text mode is ordinary selectable text; there is no overlay to lift.
+            if (textActive()) showToast("Long-press the text to select it");
+            else if (selectMode()) exitSelectMode();
+            else enterSelectMode();
+          }}
           onPaste={() => void pasteFromClipboard()}
           expanded={keysExpanded()}
           onToggleExpanded={toggleKeysExpanded}
@@ -3624,8 +3993,11 @@ export default function App() {
         />
       </div>
 
-      <Show when={view() === "agent"}>
+      <Show when={view() === "agent" ? activeId() : null} keyed>
         <AgentView
+          hostName={computerName()}
+          draftSlot={sessionDrafts.forSession(policyHost(), activeId()!, "agent")}
+          registerDismiss={(handler) => { dismissAgentLayer = handler; }}
           session={sessions().find((session) => session.id === activeId())}
           events={activeId() == null ? [] : (agentEvents().get(activeId()!) ?? [])}
           permissions={permissions().filter((request) => request.id === activeId())}
@@ -3715,6 +4087,7 @@ export default function App() {
                 title="Disconnect from host (sessions keep running)"
                 aria-label="Disconnect from host; sessions keep running"
                 onClick={() => {
+                  if (inDemo()) return void leaveDemo();
                   manualDisconnect = true;
                   // A link the core already lost sends no event to answer this.
                   void portty.disconnect().then((dropped) => {
@@ -3878,7 +4251,9 @@ export default function App() {
                           setHostMenuOpen(false);
                           setScanError("");
                           setScanning(false);
-                          setView("pair");
+                          // Pairing is with a real computer, so the demo ends here.
+                          if (inDemo()) void leaveDemo("pair");
+                          else setView("pair");
                         }}
                       >
                         <span class="portty-host-menu-plus" aria-hidden="true">
@@ -3923,10 +4298,7 @@ export default function App() {
                       </div>
                     }
                   >
-                    <SetupHelp
-                      copy={clipboardWrite}
-                      onOpenGuide={() => openLink(SETUP_GUIDE_URL)}
-                    />
+                    <SetupHelp onOpenGuide={() => openLink(SETUP_GUIDE_URL)} />
                   </Show>
                 </Show>
               }
@@ -3939,14 +4311,19 @@ export default function App() {
                       classList={{
                         "portty-session-card--waiting": pendingFor(s.id) > 0,
                       }}
-                      onClick={() => {
-                        if (renamingId() !== s.id) openSession(s);
+                      onClick={(event) => {
+                        if (event.target === event.currentTarget && renamingId() !== s.id) openSession(s);
                       }}
                     >
                       <Show
                         when={renamingId() === s.id}
                         fallback={
                           <>
+                            <button
+                              class="portty-session-open"
+                              aria-label={`Open ${s.title}${pendingFor(s.id) ? `, ${pendingFor(s.id)} approvals waiting` : ""}`}
+                              onClick={() => openSession(s)}
+                            >
                             <span
                               class="portty-session-icon"
                               title={
@@ -3993,11 +4370,12 @@ export default function App() {
                                 </span>
                               </Show>
                             </span>
+                            </button>
                             <div
                               class="portty-session-actions"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              <button title="Rename" onClick={() => startRename(s)}>
+                              <button title="Rename" aria-label={`Rename ${s.title}`} onClick={() => startRename(s)}>
                                 <Icon name="edit" />
                               </button>
                               <button
@@ -4007,11 +4385,13 @@ export default function App() {
                                     : "End session"
                                 }
                                 classList={{ "portty-kill-armed": armedKillId() === s.id }}
-                                onClick={() => killWithConfirm(s.id)}
+                                aria-label={`End ${s.title}`}
+                                aria-expanded={armedKillId() === s.id}
+                                onClick={() => { if (armedKillId() !== s.id) killWithConfirm(s.id); }}
                               >
                                 <Icon name="power" />
                                 <Show when={armedKillId() === s.id}>
-                                  <span class="portty-icon-confirm-mark">?</span>
+                                  <span class="portty-icon-confirm-mark" aria-hidden="true">?</span>
                                 </Show>
                               </button>
                             </div>
@@ -4035,6 +4415,15 @@ export default function App() {
                           </button>
                           <button title="Cancel" onClick={() => setRenamingId(null)}>
                             <Icon name="close" />
+                          </button>
+                        </div>
+                      </Show>
+                      <Show when={armedKillId() === s.id && renamingId() !== s.id}>
+                        <div class="portty-session-confirm" role="group" aria-label={`Confirm ending ${s.title}`}>
+                          <p>End “{s.title}”? This stops its process on your computer.</p>
+                          <button class="portty-btn-ghost" onClick={() => setArmedKillId(null)}>Keep session</button>
+                          <button class="portty-btn-ghost portty-session-confirm-end" onClick={() => killWithConfirm(s.id)}>
+                            End session
                           </button>
                         </div>
                       </Show>
@@ -4076,6 +4465,10 @@ export default function App() {
             >
               {!paired() ? "Connect to a host" : creating() ? "Creating…" : "+ New session"}
             </button>
+            {/* First run only: someone without a computer at hand can still look. */}
+            <Show when={showSetupHelp()}>
+              <DemoOffer disabled={connecting()} onStart={() => void startDemo()} />
+            </Show>
             <Show when={paired()}>
               {/* Opened by "+ New session" above - there is no separate
                   "somewhere else" button, because starting a shell and choosing
@@ -4083,6 +4476,9 @@ export default function App() {
               <Show when={showTerminalPicker()}>
                 <div class="portty-agent-picker">
                   <div class="portty-dir-picker">
+                    <p class="portty-dir-where">
+                      A new terminal opens on <strong>{computerName()}</strong>, in this folder:
+                    </p>
                     {/* The sheet OPENS on your default folder, so "Open here" is
                         one tap to where you usually work and there is no separate
                         shortcut row duplicating it.
@@ -4145,7 +4541,7 @@ export default function App() {
                       // rows had no stars, which is a promise the UI did not keep.
                       caption={
                         <p class="portty-dir-hint">
-                          {dirIsDefault()
+                          {dirIsDefault() && (dirRel() !== "" || dirRoot() !== "workspace")
                             ? "New terminals open here by default. Tap its star to clear it."
                             : hostDefaultDir() === "" && hostDefaultRoot() === "workspace"
                               ? "New terminals open in the workspace root. Tap any folder’s star to make it the default."
@@ -4198,6 +4594,9 @@ export default function App() {
                             request failed) stays tappable - refusing an agent we
                             have no information about would be worse than letting
                             the start fail with the host's own explanation. */}
+                        <p class="portty-dir-where">
+                          Start a coding agent on <strong>{computerName()}</strong>:
+                        </p>
                         <For
                           each={
                             [
@@ -4233,6 +4632,10 @@ export default function App() {
                   >
                     {(provider) => (
                       <div class="portty-dir-picker">
+                        <p class="portty-dir-where">
+                          {PROVIDER_LABEL[provider()] ?? provider()} starts on{" "}
+                          <strong>{computerName()}</strong>, in this folder:
+                        </p>
                         {/* The path the agent will actually run in, shown before
                             you commit - the old flow gave no indication at all. */}
                         <FolderBrowser />
@@ -4321,7 +4724,11 @@ export default function App() {
 
       {/* ── ABOUT + OPEN-SOURCE LICENCES ── */}
       <Show when={view() === "about"}>
-        <AboutScreen onBack={() => setView("list")} onLicences={() => setView("licences")} />
+        <AboutScreen
+          onBack={() => setView("list")}
+          onLicences={() => setView("licences")}
+          onDemo={inDemo() ? undefined : () => void startDemo()}
+        />
       </Show>
       <Show when={view() === "licences"}>
         <LicencesScreen onBack={() => setView("about")} />
@@ -4473,6 +4880,8 @@ export default function App() {
                         autocorrect="off"
                         autocomplete="off"
                         spellcheck={false}
+                        aria-describedby="portty-pair-hint"
+                        aria-invalid={!!ticket().trim() && !canPair() && !/^[0-9a-fA-F]{64}$/.test(ticket().trim())}
                       />
                     </label>
                     {/* A bare NodeId carries no secret, so the phrase is the
@@ -4483,6 +4892,7 @@ export default function App() {
                         <input
                           class="portty-input portty-input--mono"
                           placeholder="raven-quartz-mellow-pixel-ridge-onyx"
+                          aria-describedby="portty-pair-hint"
                           value={phrase()}
                           onInput={(e) => setPhrase(e.currentTarget.value)}
                           autocapitalize="off"
@@ -4499,11 +4909,12 @@ export default function App() {
                     >
                       {connecting() ? "Connecting…" : "Pair"}
                     </button>
+                    <p id="portty-pair-hint" class="portty-hint" role="status">{pairingHint()}</p>
                     {/* The host will not finish pairing until a human there
                         confirms this code, so it has to stay on screen for the
                         whole wait - not flash past. */}
                     <Show when={pairCode()}>
-                      <div class="portty-pair-code" role="status" aria-live="polite">
+                      <div ref={pairCodeElement} class="portty-pair-code" role="status" aria-live="polite" tabIndex={-1}>
                         <p class="portty-pair-code__label">
                           Check this matches the code on your computer, then confirm it there.
                         </p>
@@ -4565,6 +4976,9 @@ export default function App() {
                     )}
                   </Show>
                   <p class="portty-hint">{status()}</p>
+                  <Show when={!paired() && hostList().length === 0}>
+                    <DemoOffer disabled={connecting()} onStart={() => void startDemo()} />
+                  </Show>
                   <div class="portty-pair-links">
                     <button class="portty-link" onClick={() => openLink(SETUP_GUIDE_URL)}>
                       Setup guide

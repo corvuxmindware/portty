@@ -14,7 +14,7 @@
 // phone and opens Portty to read terminals / approve agent actions. It is NOT a
 // hardened boundary against webview injection - the real trust boundary is the
 // host's pairing/crypto. See Portty/13 - Real-World Defects & Fixes (D2).
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { authenticate, checkStatus, type Status } from "@tauri-apps/plugin-biometric";
 
 const PREF_KEY = "portty.biometric.enabled";
@@ -31,7 +31,7 @@ export function setBiometricPref(on: boolean): void {
 
 /**
  * Does THIS platform ship the biometric plugin? Answered by the Rust core's
- * `cfg!(mobile)`, so it is a compile-time fact, not a guess from the user agent.
+ * platform cfg, with an explicit test bypass restricted to debug iOS simulators.
  *
  * Security note: it is the difference between "there is nothing to enforce"
  * (desktop dev, no plugin) and "enforcement is broken" (mobile, plugin call
@@ -49,9 +49,10 @@ export async function platformEnforcesLock(): Promise<boolean> {
     enforcedPlatform = answer;
     return answer;
   } catch {
-    // No Tauri IPC at all (vitest, plain browser dev) → nothing to enforce, but
-    // do not remember it.
-    return false;
+    // A failed native IPC call does not prove that this is desktop dev. Keep
+    // the gate closed in Tauri and retry next time; only a plain browser may
+    // pass through without a core answer. Never cache this fallback.
+    return isTauri();
   }
 }
 

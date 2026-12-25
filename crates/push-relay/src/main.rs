@@ -17,6 +17,11 @@
 //! registrations and re-register on boot or when a wake answers 404, so a
 //! relay restart heals itself and there is nothing user-linked to leak at rest.
 
+// This crate is the Internet-facing surface and is unsafe-free by design;
+// `forbid` (not `deny`) so a future edit cannot re-enable it locally
+// (CARGOLINT-003).
+#![forbid(unsafe_code)]
+
 mod provider_auth;
 
 use std::collections::HashMap;
@@ -338,6 +343,12 @@ async fn register(
         || !valid_registration_id(&request.registration_id)
         || request.device_token.is_empty()
         || request.device_token.len() > 4096
+        // An APNs token is spliced into the provider URL path, so it must be
+        // a plain path segment (SE-08) - the FCM side validates its project
+        // id for exactly this reason. FCM tokens ride in the JSON body and
+        // keep the length-only check.
+        || (matches!(request.provider, Provider::Apns)
+            && !valid_apns_device_token(&request.device_token))
         || !valid_blob(&request.sealed_wake_blob)
     {
         return StatusCode::BAD_REQUEST;
@@ -570,6 +581,20 @@ impl PushSender for ProviderSender {
     }
 }
 
+/// An APNs device token is spliced into the provider URL path
+/// (`{apns_url}/{token}`), so - like the FCM project id in
+/// `validated_fcm_project` - it is validated as a path segment rather than
+/// trusted: `/`, `?`, `#`, `%`-escapes, or control bytes would restructure
+/// the request inside the allowlisted APNs host (SE-08). Real APNs tokens
+/// are hex; the unreserved set is allowed to stay forward-compatible.
+fn valid_apns_device_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 4096
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
 /// Build the exact APNs/FCM request separately from transport. This makes the
 /// privacy contract (opaque blob, generic text, correct token/topic/auth) fully
 /// testable without binding sockets or contacting a real provider in CI.
@@ -595,6 +620,12 @@ async fn build_provider_request(
         Provider::Apns => {
             let bearer = providers.apns_bearer()?;
             let topic = providers.apns_topic()?;
+            // Defense in depth for any registration that predates the
+            // registration-time charset check: never splice a token that can
+            // restructure the URL into a URL path (SE-08).
+            if !valid_apns_device_token(&device.device_token) {
+                return Err("device token is not a valid APNs path segment".into());
+            }
             client
                 .post(format!(
                     "{}/{}",
@@ -693,19 +724,59 @@ fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "portty_push_relay=info".into()),
-        )
-        .init();
-    let registration = match (
-        std::env::var("PORTTY_PUSH_ADMIN_TOKEN").ok(),
-        std::env::var("PORTTY_PUSH_OPEN_REGISTRATION").is_ok_and(|v| v == "1"),
-    ) {
-        (Some(token), false) => RegistrationAuth::Admin(token.into()),
+/// Strict parser for `PORTTY_PUSH_OPEN_REGISTRATION` (SE-02). Only exact
+/// affirmatives enable open mode and only exact negatives disable it;
+/// anything else - including the empty placeholder and values like `on` or
+/// `enabled` - refuses to start. The old check accepted only the literal `1`,
+/// so `=true` read as "unset" and silently selected the OTHER registration
+/// mode (or panicked with an error that never named the rejected value).
+fn open_registration_flag(raw: Option<String>) -> Result<bool, String> {
+    let Some(raw) = raw else { return Ok(false) };
+    let value = raw.trim();
+    if value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes") {
+        return Ok(true);
+    }
+    if value == "0"
+        || value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("no")
+        || value.eq_ignore_ascii_case("off")
+    {
+        return Ok(false);
+    }
+    Err(format!(
+        "PORTTY_PUSH_OPEN_REGISTRATION is set to {value:?}; use 1/true/yes to enable \
+         open registration, 0/false/no to disable it, or unset the variable"
+    ))
+}
+
+/// The registration gate (SE-01/SE-02). Panics at startup - deliberately,
+/// like the original "exactly one mode" check - rather than running a weaker
+/// mode than the operator asked for.
+fn registration_from(admin_token: Option<String>, open: Result<bool, String>) -> RegistrationAuth {
+    let open = open.unwrap_or_else(|error| panic!("{error}"));
+    match (admin_token, open) {
+        (Some(token), false) => {
+            // An empty token is a template placeholder, not a credential:
+            // `Authorization: Bearer ` strips to the same empty string and
+            // ct_eq matches it, so "gated" mode would silently behave like
+            // open registration (SE-01). A too-short token is nearly as bad
+            // for a value meant to gate every registration.
+            if token.is_empty() {
+                panic!(
+                    "PORTTY_PUSH_ADMIN_TOKEN is empty: an empty gate credential admits \
+                     every bearer-less registration. Set a real secret (e.g. `openssl \
+                     rand -hex 32`) or switch to PORTTY_PUSH_OPEN_REGISTRATION=1"
+                );
+            }
+            if token.len() < 16 {
+                panic!(
+                    "PORTTY_PUSH_ADMIN_TOKEN is shorter than 16 characters: a guessable \
+                     operator token gates every registration. Generate one with e.g. \
+                     `openssl rand -hex 32`"
+                );
+            }
+            RegistrationAuth::Admin(token.into())
+        }
         (None, true) => RegistrationAuth::Open,
         (Some(_), true) => {
             panic!("set PORTTY_PUSH_ADMIN_TOKEN or PORTTY_PUSH_OPEN_REGISTRATION=1, not both")
@@ -714,7 +785,25 @@ async fn main() {
             "configure registration: PORTTY_PUSH_OPEN_REGISTRATION=1 (self-host) \
              or PORTTY_PUSH_ADMIN_TOKEN=<secret> (gated)"
         ),
-    };
+    }
+}
+
+fn registration_from_env() -> RegistrationAuth {
+    registration_from(
+        std::env::var("PORTTY_PUSH_ADMIN_TOKEN").ok(),
+        open_registration_flag(std::env::var("PORTTY_PUSH_OPEN_REGISTRATION").ok()),
+    )
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "portty_push_relay=info".into()),
+        )
+        .init();
+    let registration = registration_from_env();
     let addr: SocketAddr = std::env::var("PORTTY_PUSH_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9877".into())
         .parse()
@@ -999,6 +1088,123 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // Path-injecting APNs token (SE-08): the token is spliced into the
+        // provider URL path, so it must be a plain path segment.
+        let body = serde_json::json!({
+            "host_pseudonym": p,
+            "registration_id": registration_id(),
+            "provider": "apns",
+            "device_token": "../escape",
+            "sealed_wake_blob": "deadbeef",
+        })
+        .to_string();
+        let res = app
+            .clone()
+            .oneshot(post_json("/v1/register", &host_secret(), body))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // ── registration mode selection (SE-01/SE-02) ─────────────────────
+
+    #[test]
+    fn open_registration_flag_accepts_only_strict_affirmatives_and_negatives() {
+        assert!(!open_registration_flag(None).unwrap());
+        for value in ["1", "true", "TRUE", "Yes", " yes "] {
+            assert!(
+                open_registration_flag(Some(value.into())).unwrap(),
+                "{value} must read as enabled"
+            );
+        }
+        for value in ["0", "false", "No", "OFF"] {
+            assert!(
+                !open_registration_flag(Some(value.into())).unwrap(),
+                "{value} must read as disabled"
+            );
+        }
+        // The old bug: every value here read as "unset", silently selecting
+        // the other registration mode.
+        for value in ["", " ", "on", "enabled", "2", "y"] {
+            assert!(
+                open_registration_flag(Some(value.into())).is_err(),
+                "{value} must refuse to start rather than guess"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "PORTTY_PUSH_ADMIN_TOKEN is empty")]
+    fn an_empty_admin_token_never_becomes_a_gate() {
+        registration_from(Some(String::new()), Ok(false));
+    }
+
+    #[test]
+    #[should_panic(expected = "shorter than 16")]
+    fn a_too_short_admin_token_never_becomes_a_gate() {
+        registration_from(Some("short-token".into()), Ok(false));
+    }
+
+    #[test]
+    fn a_real_admin_token_selects_gated_mode() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        assert!(matches!(
+            registration_from(Some(secret.into()), Ok(false)),
+            RegistrationAuth::Admin(_)
+        ));
+        assert!(matches!(
+            registration_from(None, Ok(true)),
+            RegistrationAuth::Open
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "not both")]
+    fn setting_both_modes_still_refuses_to_start() {
+        registration_from(Some("0123456789abcdef0123456789abcdef".into()), Ok(true));
+    }
+
+    #[test]
+    #[should_panic(expected = "configure registration")]
+    fn setting_no_mode_still_refuses_to_start() {
+        registration_from(None, Ok(false));
+    }
+
+    #[test]
+    fn apns_device_tokens_must_be_plain_path_segments() {
+        assert!(valid_apns_device_token(&"a".repeat(64)));
+        assert!(valid_apns_device_token("device-token-1"));
+        assert!(valid_apns_device_token("abcDEF012._-~"));
+        for bad in [
+            "",
+            "../3/device",
+            "a/b",
+            "a?query=1",
+            "a#frag",
+            "a%2Fb",
+            "a b",
+        ] {
+            assert!(!valid_apns_device_token(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_request_refuses_a_path_injecting_device_token() {
+        install_rustls_crypto_provider();
+        let client = reqwest::Client::new();
+        let providers = ProviderConfig::test_static();
+        let device = Device {
+            provider: Provider::Apns,
+            device_token: "../../../admin/credentials".into(),
+            sealed_wake_blob: "aabbccdd".into(),
+            refreshed: Instant::now(),
+        };
+        assert!(
+            build_provider_request(&client, &providers, &device, NotificationKind::Wake)
+                .await
+                .is_err(),
+            "a token that can restructure the provider URL must never reach the wire"
+        );
     }
 
     #[tokio::test]

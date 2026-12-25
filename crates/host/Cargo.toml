@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
 description = "Portty host daemon - PTY session manager + dumb byte pipe + local-proof server."
 
 [dependencies]
@@ -57,3 +58,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+
+# Inherit the workspace lint escalation (CARGOLINT-001).
+[lints]
+workspace = true

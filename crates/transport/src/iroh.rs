@@ -25,7 +25,7 @@ use zeroize::Zeroize;
 use crate::crypto::envelope::EnvelopeCipher;
 use crate::crypto::pairing::pair_verification_code;
 use crate::error::{ProtocolError, SyncResult, TransportError};
-use crate::frame::{read_frame, validate_protocol_version, write_frame, PROTOCOL_VERSION};
+use crate::frame::{validate_protocol_version, write_frame, FrameReader, PROTOCOL_VERSION};
 use crate::handshake::{
     derive_pair_material, derive_reconnect_token, ClientHandshake, HandshakeMessage, Outcome,
     PairEventKey, PairId, ResumptionToken, ServerHandshake,
@@ -42,6 +42,18 @@ const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_STREAM_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_CONNECTION_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_SEND_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Streams a peer may hold open on one connection. Portty uses a single
+/// bidirectional stream; the second is only a spare. QUIC's defaults (100 of each
+/// kind) would let a peer fill the connection window with data on streams nobody
+/// ever reads - and once it is full, the real stream stalls with it.
+const MAX_PEER_BIDI_STREAMS: u32 = 2;
+const MAX_PEER_UNI_STREAMS: u32 = 0;
+
+/// How long a dial may take, from address lookup to an open stream. A computer
+/// that is off never answers, and whoever is waiting on this phone's screen
+/// should be told so and offered a retry.
+const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Bounded QUIC knobs. The 4 MiB stream window covers roughly 100 Mbit/s at
 /// 300 ms RTT without starving file transfer, while the connection and send
@@ -174,6 +186,8 @@ pub struct IrohTransport {
     connection: Connection,
     send: SendStream,
     recv: RecvStream,
+    /// Starts with the small handshake cap; [`Self::split`] lifts it.
+    frames: FrameReader,
     peer_node_id: NodeId,
 }
 
@@ -194,12 +208,25 @@ impl IrohTransport {
             connection,
             send,
             recv,
+            frames: FrameReader::for_handshake(),
             peer_node_id,
         })
     }
 
-    /// Client-side dial: resolve the peer + open the bi-stream.
+    /// Client-side dial: resolve the peer + open the bi-stream. Gives up after
+    /// [`DIAL_TIMEOUT`].
     pub async fn connect(endpoint: &Endpoint, peer: NodeAddr) -> Result<Self, TransportError> {
+        tokio::time::timeout(DIAL_TIMEOUT, Self::dial(endpoint, peer))
+            .await
+            .unwrap_or_else(|_| {
+                Err(TransportError::Iroh(format!(
+                    "connect: no answer within {} s",
+                    DIAL_TIMEOUT.as_secs()
+                )))
+            })
+    }
+
+    async fn dial(endpoint: &Endpoint, peer: NodeAddr) -> Result<Self, TransportError> {
         let peer_node_id = peer.id;
         let connection = endpoint
             .connect(peer, SYNC_ALPN)
@@ -213,24 +240,30 @@ impl IrohTransport {
             connection,
             send,
             recv,
+            frames: FrameReader::for_handshake(),
             peer_node_id,
         })
     }
 
-    /// Split into independent read/write halves. Use this once the handshake is
-    /// done so a dedicated reader task and a writer can run concurrently - a
-    /// single `Transport::recv` future polled under `select!` would be cancelled
-    /// mid-frame and corrupt the framing; splitting avoids that. Each half holds
-    /// a clone of the `Connection` so the QUIC session stays alive for both.
-    pub fn split(self) -> (IrohWriter, IrohReader) {
+    /// Split into independent read/write halves, once the handshake has SUCCEEDED:
+    /// this also raises the inbound frame cap from the handshake allowance to
+    /// session size, which only an authenticated peer may have.
+    ///
+    /// Read and write from different tasks. A link that stops being read while a
+    /// write waits can freeze for good: with both sides sending in bulk, each one
+    /// waits for the other to read. Each half holds a clone of the `Connection`
+    /// so the QUIC session stays alive for both.
+    pub fn split(mut self) -> (IrohWriter, IrohReader) {
+        self.frames.lift_handshake_cap();
         (
             IrohWriter {
-                _conn: self.connection.clone(),
+                conn: self.connection.clone(),
                 send: self.send,
             },
             IrohReader {
                 _conn: self.connection,
                 recv: self.recv,
+                frames: self.frames,
             },
         )
     }
@@ -258,7 +291,7 @@ impl IrohTransport {
 
 /// Write half of an iroh transport. Carries raw framed bytes (postcard payload).
 pub struct IrohWriter {
-    _conn: Connection,
+    conn: Connection,
     send: SendStream,
 }
 
@@ -266,6 +299,7 @@ pub struct IrohWriter {
 pub struct IrohReader {
     _conn: Connection,
     recv: RecvStream,
+    frames: FrameReader,
 }
 
 impl IrohWriter {
@@ -274,17 +308,25 @@ impl IrohWriter {
         write_frame(&mut self.send, PROTOCOL_VERSION, bytes).await
     }
 
-    /// Gracefully FIN the send stream so the peer's reader sees EOF, not a reset.
-    pub async fn shutdown(&mut self) -> Result<(), TransportError> {
-        self.send.shutdown().await.map_err(TransportError::Io)?;
-        Ok(())
+    /// End the stream, give the peer up to `linger` to acknowledge everything
+    /// written so far, then close the connection.
+    ///
+    /// Closing at once would discard whatever the peer has not acknowledged yet,
+    /// so the last frame - an unpair result, a revocation notice - could vanish
+    /// and the peer would report a lost link instead. A peer that already hung up
+    /// resolves the wait immediately.
+    pub async fn finish(mut self, linger: std::time::Duration) {
+        if self.send.finish().is_ok() {
+            let _ = tokio::time::timeout(linger, self.send.stopped()).await;
+        }
+        self.conn.close(0u32.into(), b"portty: done");
     }
 }
 
 impl IrohReader {
-    /// Read one framed postcard payload.
+    /// Read one framed postcard payload. Cancel-safe (see [`FrameReader`]).
     pub async fn recv_raw(&mut self) -> Result<Vec<u8>, TransportError> {
-        let (version, bytes) = read_frame(&mut self.recv).await?;
+        let (version, bytes) = self.frames.read_frame(&mut self.recv).await?;
         validate_protocol_version(version)?;
         Ok(bytes)
     }
@@ -304,7 +346,7 @@ where
     }
 
     async fn recv(&mut self) -> Result<M, TransportError> {
-        let (ver, bytes) = read_frame(&mut self.recv).await?;
+        let (ver, bytes) = self.frames.read_frame(&mut self.recv).await?;
         validate_protocol_version(ver)?;
         postcard::from_bytes(&bytes).map_err(|e| TransportError::Iroh(format!("decode: {e}")))
     }
@@ -329,6 +371,12 @@ where
 /// plain text on every connect, so whoever runs the network's DNS could follow
 /// one computer's ID across networks - for a record the HTTPS lookup already
 /// fetches from the same server.
+///
+/// Hostnames (n0's relays, the pkarr server) resolve through
+/// [`crate::dns_fallback::dns_resolver`]: the system resolver first, public
+/// resolvers only if it fails. A router that refuses `dns.iroh.link` otherwise
+/// stops the host publishing and the phone finding it, and the compact QR - which
+/// carries no addresses - can never pair on that network.
 pub async fn build_endpoint(
     identity: &Identity,
     relay_mode: RelayMode,
@@ -346,8 +394,11 @@ pub async fn build_endpoint(
         .stream_receive_window((tuning.stream_window_bytes as u32).into())
         .receive_window((tuning.connection_window_bytes as u32).into())
         .send_window(tuning.send_window_bytes)
+        .max_concurrent_bidi_streams(MAX_PEER_BIDI_STREAMS.into())
+        .max_concurrent_uni_streams(MAX_PEER_UNI_STREAMS.into())
         .build();
     Endpoint::builder(presets::Minimal)
+        .dns_resolver(crate::dns_fallback::dns_resolver())
         .address_lookup(PkarrPublisher::n0_dns())
         .address_lookup(PkarrResolver::n0_dns())
         .secret_key(secret)
@@ -386,6 +437,11 @@ const MAX_TICKET_CHARS: usize = 4096;
 /// failing a pair outright over a cosmetic field would be the worse outcome.
 const MAX_TICKET_ADDRS: usize = 16;
 
+/// Most IPv6 networks (/64s) a ticket lists. IPv4 is not capped here: a computer
+/// with Docker, WSL or VPN adapters has many, and its real LAN address can sort
+/// after all of them.
+const TICKET_MAX_V6_NETS: usize = 4;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct TicketWire {
     nid: String,
@@ -403,6 +459,64 @@ struct TicketWire {
     s: Option<String>,
 }
 
+/// Which of the host's direct addresses go into a pairing ticket.
+///
+/// The phone reads at most [`MAX_TICKET_ADDRS`], in order, so an address it cannot
+/// use can push out one it needs. Dropped:
+///
+/// - unspecified and multicast: never dialable;
+/// - loopback: reaches the phone itself, not the host;
+/// - IPv6 link-local: needs an interface scope that only means something here;
+/// - IPv4 link-local, unless it is the only IPv4 there is (a cable, or a router
+///   without DHCP);
+/// - duplicates, and a second IPv6 address in the same /64 on the same port: the
+///   stable and the temporary address reach the same socket.
+///
+/// IPv4 goes first. If nothing routable is left - a test machine with only
+/// loopback - what can be dialed at all is kept rather than an empty list.
+fn ticket_addrs<'a>(
+    addrs: impl IntoIterator<Item = &'a std::net::SocketAddr>,
+) -> Vec<std::net::SocketAddr> {
+    use std::net::SocketAddr;
+    let mut all: Vec<SocketAddr> = Vec::new();
+    let mut v4 = Vec::new();
+    let mut v4_link_local = Vec::new();
+    let mut v6 = Vec::new();
+    let mut v6_nets: Vec<(u64, u16)> = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip();
+        if ip.is_unspecified() || ip.is_multicast() || all.contains(addr) {
+            continue;
+        }
+        all.push(*addr);
+        if ip.is_loopback() {
+            continue;
+        }
+        match addr {
+            SocketAddr::V4(a) if a.ip().is_link_local() => v4_link_local.push(*addr),
+            SocketAddr::V4(_) => v4.push(*addr),
+            SocketAddr::V6(a) if a.ip().is_unicast_link_local() => {}
+            SocketAddr::V6(a) => {
+                // The upper 64 bits are the network prefix.
+                let net = ((a.ip().to_bits() >> 64) as u64, a.port());
+                if v6_nets.len() < TICKET_MAX_V6_NETS && !v6_nets.contains(&net) {
+                    v6_nets.push(net);
+                    v6.push(*addr);
+                }
+            }
+        }
+    }
+    if v4.is_empty() {
+        v4 = v4_link_local;
+    }
+    v4.extend(v6);
+    if v4.is_empty() {
+        all
+    } else {
+        v4
+    }
+}
+
 /// Encode a `NodeAddr` to the pairing-ticket string format, optionally carrying
 /// the session's one-time [`PairingSecret`] so the joiner can fold it into the
 /// first-pair proof.
@@ -413,7 +527,10 @@ pub fn encode_ticket(
     use base64::Engine;
     let mut wire = TicketWire {
         nid: addr.id.to_string(),
-        a: addr.ip_addrs().map(|sa| sa.to_string()).collect(),
+        a: ticket_addrs(addr.ip_addrs())
+            .iter()
+            .map(|sa| sa.to_string())
+            .collect(),
         r: addr.relay_urls().next().map(|u| u.to_string()),
         s: secret.map(|sec| sec.to_b64()),
     };
@@ -780,6 +897,7 @@ where
 mod tests {
     use super::*;
     use crate::error::SyncError;
+    use crate::frame::{read_frame, HANDSHAKE_MAX_FRAME_BYTES};
     use crate::handshake::PairingFailure;
     use ed25519_dalek::SigningKey;
 
@@ -886,6 +1004,82 @@ mod tests {
         assert_eq!(phone_outcome.unwrap().peer_device_id, DeviceId([2; 16]));
     }
 
+    /// Two endpoints on this machine, and the second one's address.
+    async fn endpoint_pair() -> (Endpoint, Endpoint, NodeAddr) {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [phone, host] = dirs.each_ref().map(|dir| {
+            let identity = Identity::load_or_create(dir.path()).unwrap();
+            async move { build_endpoint(&identity, RelayMode::Disabled).await }
+        });
+        let (phone, host) = (phone.await.unwrap(), host.await.unwrap());
+        let port = host
+            .bound_sockets()
+            .into_iter()
+            .find(std::net::SocketAddr::is_ipv4)
+            .expect("an IPv4 socket")
+            .port();
+        let addr = NodeAddr::new(host.id()).with_ip_addr(([127, 0, 0, 1], port).into());
+        (phone, host, addr)
+    }
+
+    /// Someone who knows the NodeId but has not paired gets a handshake-sized
+    /// allowance; the same frame is fine once the handshake is over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_sized_frames_are_refused_until_the_handshake_is_done() {
+        let (phone, host, addr) = endpoint_pair().await;
+        let big = vec![7u8; HANDSHAKE_MAX_FRAME_BYTES as usize];
+        for paired in [false, true] {
+            let accept = async {
+                let conn = host.accept().await.unwrap().await.unwrap();
+                let mut transport = IrohTransport::accept(conn).await.unwrap();
+                if paired {
+                    transport.split().1.recv_raw().await
+                } else {
+                    Transport::<Vec<u8>>::recv(&mut transport).await
+                }
+            };
+            let dial = async {
+                let (mut writer, reader) = IrohTransport::connect(&phone, addr.clone())
+                    .await
+                    .unwrap()
+                    .split();
+                writer.send_raw(&big).await.ok();
+                (writer, reader)
+            };
+            let (got, _link) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::join!(accept, dial)
+            })
+            .await
+            .expect("the frame is answered either way");
+            if paired {
+                assert_eq!(got.unwrap(), big);
+            } else {
+                assert!(
+                    matches!(got, Err(TransportError::FrameTooLarge(_))),
+                    "{got:?}"
+                );
+            }
+        }
+    }
+
+    /// Portty uses no unidirectional streams, so a peer gets none to park data on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_cannot_open_streams_nobody_reads() {
+        use std::time::Duration;
+
+        let (phone, host, addr) = endpoint_pair().await;
+        let (served, conn) = tokio::join!(
+            async { host.accept().await.unwrap().await.unwrap() },
+            phone.connect(addr, SYNC_ALPN),
+        );
+        let conn = conn.unwrap();
+        let bi = tokio::time::timeout(Duration::from_secs(10), conn.open_bi()).await;
+        assert!(matches!(bi, Ok(Ok(_))), "the one stream Portty needs opens");
+        let uni = tokio::time::timeout(Duration::from_secs(1), conn.open_uni()).await;
+        assert!(uni.is_err(), "no credit for a stream of the other kind");
+        drop(served);
+    }
+
     #[test]
     fn node_id_to_device_id_matches_identity_derivation() {
         let sk_bytes = [7u8; 32];
@@ -935,6 +1129,69 @@ mod tests {
         assert!(ticket.starts_with("portty1:"));
         let back = decode_ticket(&ticket).unwrap();
         assert_eq!(back.id, node_id);
+    }
+
+    fn sa(s: &str) -> std::net::SocketAddr {
+        s.parse().expect("test socket addr")
+    }
+
+    /// A laptop on an IPv6 network: LAN IPv4, two global IPv6 in one /64 (stable
+    /// and temporary), a link-local IPv6, and loopback.
+    fn typical_addrs() -> Vec<std::net::SocketAddr> {
+        [
+            "127.0.0.1:52011",
+            "[::1]:52012",
+            "[fe80::5519:ce09:441:f800%13]:52012",
+            "[2001:db8:27:81e9:c801:a539:dab8:b7df]:52012",
+            "[2001:db8:27:81e9:c7f2:4b2b:4fb5:4fa7]:52012",
+            "192.168.29.20:52011",
+        ]
+        .map(sa)
+        .to_vec()
+    }
+
+    #[test]
+    fn a_ticket_lists_only_addresses_the_phone_can_use() {
+        assert_eq!(
+            ticket_addrs(&typical_addrs()),
+            [
+                sa("192.168.29.20:52011"),
+                sa("[2001:db8:27:81e9:c801:a539:dab8:b7df]:52012"),
+            ]
+        );
+
+        // The same through the real encoder and the phone's decoder. iroh keeps
+        // the addresses in its own order, so either of the two IPv6 may survive.
+        let node_id = SecretKey::from_bytes(&[4u8; 32]).public();
+        let addr = typical_addrs()
+            .into_iter()
+            .fold(NodeAddr::new(node_id), NodeAddr::with_ip_addr);
+        let back = decode_ticket(&encode_ticket(&addr, None).unwrap()).unwrap();
+        assert_eq!(back.ip_addrs().count(), 2, "{back:?}");
+        assert!(back.ip_addrs().any(|a| *a == sa("192.168.29.20:52011")));
+    }
+
+    /// Virtual adapters must not crowd out the real LAN address.
+    #[test]
+    fn a_ticket_keeps_every_ipv4_and_caps_only_ipv6_networks() {
+        let v4: Vec<_> = (0..10u8)
+            .map(|i| sa(&format!("172.{}.0.1:5000", 16 + i)))
+            .collect();
+        let v6 = (1..=6).map(|n| sa(&format!("[2001:db8:{n:x}::1]:5000")));
+        let got = ticket_addrs(&v6.chain(v4.clone()).collect::<Vec<_>>());
+        assert_eq!(got[..v4.len()], v4, "IPv4 first, none dropped");
+        assert_eq!(got.len(), v4.len() + TICKET_MAX_V6_NETS);
+    }
+
+    #[test]
+    fn a_ticket_falls_back_to_the_only_address_there_is() {
+        // A cable, or a router without DHCP.
+        let link_local = [sa("169.254.10.20:5000"), sa("[fe80::1%3]:5000")];
+        assert_eq!(ticket_addrs(&link_local), [sa("169.254.10.20:5000")]);
+        // Nothing but loopback.
+        let local = [sa("0.0.0.0:5000"), sa("127.0.0.1:5000"), sa("[::1]:5000")];
+        assert_eq!(ticket_addrs(&local), local[1..]);
+        assert!(ticket_addrs(&[]).is_empty());
     }
 
     #[test]

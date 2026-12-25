@@ -1,0 +1,206 @@
+/* Text mode (ReaderView.tsx). Colours, corners and the terminal font come from
+   the tokens in styles.css. Sizes are rem so the phone's text-size setting
+   applies. */
+
+.portty-reader {
+  position: absolute;
+  inset: 0;
+  /* Above xterm's own layers, which stay in place underneath. */
+  z-index: 20;
+  background: var(--bg);
+}
+.portty-reader-scroll {
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  padding: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  color: var(--text-1);
+  font-size: 0.95rem;
+  line-height: 1.5;
+}
+.portty-reader-log {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  min-width: 0;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.portty-reader-line {
+  min-height: 0.8em; /* an empty line is a paragraph gap */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.portty-reader-bold { font-weight: 700; }
+.portty-reader-dim { opacity: 0.72; }
+.portty-reader-cursor {
+  color: #000 !important;
+  background: var(--lime) !important;
+}
+
+.portty-reader-side {
+  color: var(--text-3);
+  font-size: 0.78rem;
+}
+.portty-reader-side summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+.portty-reader-user {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 0.5rem 0.8rem;
+  border-radius: var(--radius-lg) var(--radius-lg) 0.3rem var(--radius-lg);
+  background: var(--surface-3);
+}
+/* The laptop paints its prompt row; the bubble replaces that. */
+.portty-reader-user span,
+.portty-reader-note span {
+  color: inherit !important;
+  background: none !important;
+  opacity: 1;
+}
+.portty-reader-tool,
+.portty-reader-output,
+.portty-reader-table,
+.portty-reader-plain,
+.portty-reader-code {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+.portty-reader-tool,
+.portty-reader-output {
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+}
+.portty-reader-tool { font-weight: 650; }
+.portty-reader-output { color: var(--text-2); }
+/* A call and its output read as one card. */
+.portty-reader-tool:has(+ .portty-reader-output) {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.portty-reader-tool + .portty-reader-output {
+  margin-top: -0.85rem;
+  border-top: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+/* Wrapping a table destroys it: scroll it sideways instead. */
+.portty-reader-table {
+  overflow-x: auto;
+  touch-action: pan-x pan-y;
+}
+.portty-reader-table .portty-reader-line {
+  white-space: pre;
+  line-height: 1.25;
+}
+.portty-reader-note {
+  color: var(--text-3);
+  font-size: 0.78rem;
+}
+
+.portty-reader-menu {
+  padding: 0.85rem;
+  border: 1px solid rgb(var(--lime-rgb) / 0.45);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+}
+.portty-reader-code {
+  padding: 0.3rem 0.6rem;
+  background: var(--bg);
+}
+.portty-reader-options {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0.7rem 0 0.6rem;
+}
+.portty-reader-options button {
+  min-height: 48px;
+  padding: 0.55rem 0.8rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+  color: var(--text-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+}
+.portty-reader-options small {
+  display: block;
+  color: var(--text-2);
+  font-size: 0.8rem;
+}
+.portty-reader-options button.portty-reader-option-on {
+  border-color: var(--lime);
+  background: rgb(var(--lime-rgb) / 0.14);
+}
+.portty-reader-confirm {
+  width: 100%;
+  min-height: 48px;
+  padding: 0.5rem 0.8rem;
+  border-radius: var(--radius-md);
+  background: var(--lime);
+  color: #000;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.portty-reader-next {
+  width: 100%;
+  min-height: 48px;
+  margin-top: 0.45rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--text-1);
+}
+.portty-reader-options button:disabled,
+.portty-reader-next:disabled,
+.portty-reader-confirm:disabled { opacity: 0.45; }
+.portty-reader-hint {
+  margin: 0.5rem 0 0;
+  color: var(--text-3);
+  font-size: 0.75rem;
+}
+
+.portty-reader-draft {
+  padding: 0.5rem 0.7rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--text-2);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+.portty-reader-draft b {
+  display: block;
+  color: var(--text-3);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+.portty-reader-earlier {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 44px;
+  padding: 0 1rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-2);
+  font-size: 0.78rem;
+}
+.portty-reader-latest {
+  position: absolute;
+  right: 0.7rem;
+  bottom: 0.7rem;
+  min-width: 48px;
+  min-height: 48px;
+  background: color-mix(in srgb, var(--surface-2) 90%, transparent);
+}

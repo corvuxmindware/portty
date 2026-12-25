@@ -7,6 +7,9 @@ encrypted peer-to-peer connection. Pair once, then watch and control shells,
 resume saved hosts, transfer files, and handle coding-agent approvals from the
 mobile app.
 
+See the [release notes](packaging/RELEASE-NOTES.md) for changes and the distinction
+between published CLI releases and mobile build submissions.
+
 The desktop product is command-line only:
 
 - `portty` wraps a shell or command and mirrors it locally and remotely.
@@ -189,6 +192,9 @@ For service setup and mobile build instructions, see the
 
 6. Open that session in the phone app. Input from either device reaches the
    same wrapped PTY.
+   The button in the terminal header changes the view: **Fit** wraps the
+   terminal to the phone, **Text** shows a coding agent's screen as readable
+   text, and **1:1** shows the computer's exact screen.
 
 7. Check or stop the daemon later:
 

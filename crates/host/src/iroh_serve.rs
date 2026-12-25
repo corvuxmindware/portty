@@ -418,8 +418,9 @@ pub struct PairingGuard {
 /// MINTS fresh ticket/manual secrets + PIN (the startup banner's pair becomes
 /// invalid), re-encodes the ticket/QR, and reopens the enrollment window.
 pub struct PairingReopen {
-    /// Address snapshot for re-encoding tickets (same lifetime as the banner's).
-    addr: iroh::EndpointAddr,
+    /// Asked for its address each time: a snapshot from startup can predate the
+    /// relay connection, and goes stale when the computer changes network.
+    endpoint: iroh::Endpoint,
     state: SharedPairingState,
     /// So a connected `portty pair` can attach itself as the console that
     /// confirms the comparison code - the only approval channel a daemonised
@@ -447,14 +448,21 @@ pub struct FreshPairing {
     pub window_secs: u64,
 }
 
+/// How long `portty pair` waits for this host to reach a relay. Only then does a
+/// phone on another network have a way in, so a code printed right after startup
+/// is worth a short wait; without a relay the code still works on the same network.
+const RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl PairingReopen {
     /// Mint fresh credentials, arm them for the accept path, reopen the
     /// first-pair window, and return everything the CLI needs to print.
-    pub fn reopen(&self) -> crate::error::HostResult<FreshPairing> {
+    pub async fn reopen(&self) -> crate::error::HostResult<FreshPairing> {
+        let _ = tokio::time::timeout(RELAY_WAIT, self.endpoint.online()).await;
+        let addr = self.endpoint.addr();
         let ticket_secret = PairingSecret::generate_ticket();
         let manual_secret = PairingSecret::generate_manual();
-        let ticket = encode_ticket(&self.addr, Some(&ticket_secret))?;
-        let qr = encode_compact_ticket(&self.addr, &ticket_secret)?;
+        let ticket = encode_ticket(&addr, Some(&ticket_secret))?;
+        let qr = encode_compact_ticket(&addr, &ticket_secret)?;
         let phrase = manual_secret
             .to_phrase()
             .expect("a manual pairing secret always has a phrase");
@@ -552,6 +560,62 @@ pub async fn serve(identity_dir: &Path, seed_sessions: usize) -> crate::error::H
     Ok(())
 }
 
+/// Relay selection for the serving endpoint, from `PORTTY_RELAY_URL`.
+///
+/// Unset/empty/`default` → n0's public relays (the out-of-box behavior).
+/// `disabled`/`none`/`off` → no relays at all (direct connections only; a
+/// phone behind a hard NAT will likely fail to connect - for people who want
+/// zero third-party dependency and accept that).
+/// Anything else → one or more self-hosted iroh relay URLs (`https://…`),
+/// comma- or space-separated. A URL that fails to parse falls back to the
+/// default map with a warning rather than silently disabling relay fallback:
+/// this knob exists so people can point at their own relay, and a typo that
+/// produced "no relays" would look like the host being unreachable.
+///
+/// Only the HOST honors this. Phones keep n0's map so a paired phone can still
+/// find the host; a self-hosted relay is published in the host's pkarr record
+/// either way.
+fn relay_mode_from_env() -> RelayMode {
+    relay_mode_from_value(std::env::var("PORTTY_RELAY_URL").ok().as_deref())
+}
+
+fn relay_mode_from_value(raw: Option<&str>) -> RelayMode {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return RelayMode::Default;
+    };
+    if raw.eq_ignore_ascii_case("default") {
+        return RelayMode::Default;
+    }
+    if ["disabled", "none", "off"]
+        .iter()
+        .any(|word| raw.eq_ignore_ascii_case(word))
+    {
+        tracing::warn!(
+            "PORTTY_RELAY_URL=disabled: relays are OFF - phones behind hard NATs \
+             will not be able to connect"
+        );
+        return RelayMode::Disabled;
+    }
+    let urls: Vec<iroh::RelayUrl> = raw
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<iroh::RelayUrl>())
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                value = raw,
+                "PORTTY_RELAY_URL is not a valid relay URL list; using n0's default relays"
+            );
+            Vec::new()
+        });
+    if urls.is_empty() {
+        return RelayMode::Default;
+    }
+    RelayMode::custom(urls)
+}
+
 /// Build the identity + iroh endpoint, print the pairing ticket + PIN, and seed
 /// `seed_sessions` shells. Returns the shared session manager, the endpoint
 /// (the caller must keep it alive for the connection lifetime), the handshake
@@ -573,7 +637,7 @@ pub async fn setup(
         warn!(%error, "could not prune stale ACP event logs");
     }
     let identity = Identity::load_or_create(identity_dir)?;
-    let endpoint = build_endpoint(&identity, RelayMode::Default).await?;
+    let endpoint = build_endpoint(&identity, relay_mode_from_env()).await?;
     let mgr = SessionManager::new_with_cap(crate::session::scrollback_cap_from_env());
     let peers = Arc::new(AsyncMutex::new(PeerStore::load(identity_dir)?));
 
@@ -585,9 +649,6 @@ pub async fn setup(
         mgr.spawn_shell(Some(workspace.clone()), Some(format!("session {i}")))
             .await?;
     }
-
-    // Give iroh a moment to register its relay URL before snapshotting the addr.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     // Startup arms NOTHING and prints NO pairing material. See
     // `closed_pairing_guard` for why; `portty pair` is the only thing that mints
@@ -637,7 +698,7 @@ pub async fn setup(
     );
 
     let pairing = Arc::new(PairingReopen {
-        addr: endpoint.addr(),
+        endpoint: endpoint.clone(),
         state: pairing_state,
         confirm: guard.confirm.clone(),
     });
@@ -1048,22 +1109,45 @@ pub async fn accept_loop(
             } else {
                 ResumedWith::CurrentToken
             };
-            let pair_id = match peers.lock().await.commit_host_handshake(
-                outcome.peer_device_id,
-                HandshakeCommit {
-                    ticket: None,
-                    token: outcome.reconnect_token,
-                    resumed: outcome.resumed,
-                    candidate_pair_id: outcome.pair_id,
-                    candidate_event_key: outcome.pair_event_key,
-                    observed_revocation,
-                    observed_token,
-                },
-                resumed_with,
-            ) {
-                Ok(pair_id) => pair_id,
-                Err(e) => {
+            // The commit's durability chain (write+fsync, rename+fsync, parent
+            // fsync - see `CredentialStore::write`) must not run inline here:
+            // it holds the process-wide peers mutex for as long as the disk
+            // takes, so on a slow or network-backed home dir one authenticated
+            // reconnect could stall every other handshake, the per-frame
+            // revocation checks, and the pairing queue behind a single flush -
+            // with the peer choosing when to trigger it, and enough concurrent
+            // commits able to pin every runtime worker. `spawn_blocking` puts
+            // the fsync work on the blocking pool (tasks waiting on the mutex
+            // park asynchronously instead of blocking workers), and this task
+            // still awaits the durable outcome before acknowledging the phone,
+            // so the commit-before-ack ordering is unchanged.
+            let commit_peers = peers.clone();
+            let commit_peer = outcome.peer_device_id;
+            let commit = HandshakeCommit {
+                ticket: None,
+                token: outcome.reconnect_token,
+                resumed: outcome.resumed,
+                candidate_pair_id: outcome.pair_id,
+                candidate_event_key: outcome.pair_event_key,
+                observed_revocation,
+                observed_token,
+            };
+            let pair_id = match tokio::task::spawn_blocking(move || {
+                commit_peers.blocking_lock().commit_host_handshake(
+                    commit_peer,
+                    commit,
+                    resumed_with,
+                )
+            })
+            .await
+            {
+                Ok(Ok(pair_id)) => pair_id,
+                Ok(Err(e)) => {
                     warn!(peer = %outcome.peer_device_id, error = %e, "rejecting completed handshake: pair state changed or could not be persisted");
+                    return;
+                }
+                Err(e) => {
+                    warn!(peer = %outcome.peer_device_id, error = %e, "rejecting completed handshake: the durable commit did not complete");
                     return;
                 }
             };
@@ -1084,8 +1168,12 @@ pub async fn accept_loop(
                 // Not rolled back on purpose: a send error can arrive after the
                 // bytes actually reached the phone, and restoring the old token then
                 // would put us in the worse direction. Accepting one honest failure
-                // beats guessing. (A one-reconnect grace period on the previous
-                // token would remove this cliff; it needs peer-store support.)
+                // beats guessing. This cliff is smaller than it looks: the commit
+                // stages the phone's pre-rotation token as a one-use grace
+                // credential (`PeerStore::commit_host_handshake`), so a phone that
+                // missed this ack reconnects on its previous token exactly like any
+                // other missed rotation - only a phone that misses BOTH the ack and
+                // that one grace window must run `portty pair` again.
                 warn!(peer = %outcome.peer_device_id, error = %e, "paired but could not acknowledge the phone; it must re-pair with `portty pair`");
                 return;
             }
@@ -1153,7 +1241,117 @@ pub async fn accept_loop(
     }
 }
 
+/// Batches of the command loop's own frames that may wait for the phone (see
+/// [`Direct`]). A batch is at most one scrollback snapshot, so this bounds the
+/// queue to a few MiB at the default scrollback cap.
+const DIRECT_QUEUE_BATCHES: usize = 8;
+
+/// How long a closing link waits for the phone to acknowledge its last frame.
+/// Shorter than the grace `ActiveDevices::notify_revoked` gives before it aborts
+/// the connection outright.
+const CLOSE_LINGER: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// The command loop's way to the phone: a queue in front of [`write_loop`].
+///
+/// The loop must not write to the socket itself. A write waits for the phone to
+/// read, and while the loop waits it does not read either - so when the phone was
+/// also sending in bulk, both ends could wait on each other forever, with QUIC's
+/// keepalives holding the dead link open.
+struct Direct(mpsc::Sender<Vec<Frame>>);
+
+impl Direct {
+    async fn send(&self, frame: Frame) -> crate::error::HostResult<()> {
+        self.send_all(vec![frame]).await
+    }
+
+    /// Queue frames that must reach the phone back to back: live output already
+    /// queued elsewhere must not land between a screen reset and its snapshot.
+    async fn send_all(&self, frames: Vec<Frame>) -> crate::error::HostResult<()> {
+        self.0
+            .send(frames)
+            .await
+            .map_err(|_| TransportError::Closed.into())
+    }
+}
+
+/// A child task that dies with the connection. The connection task is aborted on
+/// revoke and when the same phone reconnects; a detached child would outlive it,
+/// and as each holds a handle to the QUIC connection, so would the link.
+struct ChildTask<T>(JoinHandle<T>);
+
+impl<T> Drop for ChildTask<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The only writer on a phone's link. Sends, in order of priority: a revocation
+/// notice (and then nothing more), the command loop's own frames, then session
+/// output and events. Being the only place that seals keeps the envelope's
+/// sequence numbers in wire order.
+///
+/// Returns when the link is revoked or breaks, or once the command loop hangs up
+/// its [`Direct`] end and everything it queued has been sent.
+async fn write_loop(
+    mut writer: IrohWriter,
+    cipher: Arc<EnvelopeCipher>,
+    mut security_rx: mpsc::Receiver<crate::active::ConnectionControl>,
+    mut direct_rx: mpsc::Receiver<Vec<Frame>>,
+    mut out_rx: mpsc::Receiver<Frame>,
+) -> crate::error::HostResult<()> {
+    let mut batch = std::collections::VecDeque::new();
+    loop {
+        // Polled again before EVERY frame, so a queued revocation always goes
+        // ahead of session data, including the rest of a batch.
+        let frame = tokio::select! {
+            biased;
+            control = security_rx.recv() => {
+                // The tombstone was committed before this control was queued.
+                // Best-effort notify over the authenticated envelope, then close
+                // whether or not it got out.
+                if let Some(crate::active::ConnectionControl::Revoked { pair_id, event_id }) = control {
+                    let notice = Frame::PairRevoked { pair_id, event_id };
+                    if send_frame(&mut writer, &cipher, &notice).await.is_ok() {
+                        writer.finish(CLOSE_LINGER).await;
+                    }
+                }
+                return Ok(());
+            }
+            frame = next_outbound(&mut batch, &mut direct_rx, &mut out_rx) => frame,
+        };
+        let Some(frame) = frame else {
+            writer.finish(CLOSE_LINGER).await;
+            return Ok(());
+        };
+        send_frame(&mut writer, &cipher, &frame).await?;
+    }
+}
+
+/// The next frame to write: the rest of the current batch, then the command
+/// loop's queue, then everything else. `None` once the command loop is gone and
+/// its queue is empty. Cancel-safe: nothing is taken off a queue and then lost.
+async fn next_outbound(
+    batch: &mut std::collections::VecDeque<Frame>,
+    direct_rx: &mut mpsc::Receiver<Vec<Frame>>,
+    out_rx: &mut mpsc::Receiver<Frame>,
+) -> Option<Frame> {
+    loop {
+        if let Some(frame) = batch.pop_front() {
+            return Some(frame);
+        }
+        tokio::select! {
+            biased;
+            frames = direct_rx.recv() => batch.extend(frames?),
+            Some(frame) = out_rx.recv() => return Some(frame),
+        }
+    }
+}
+
 /// Drive one paired phone: stream sessions over the sealed channel.
+///
+/// Three tasks share the link so that it never stops being read: a reader, a
+/// writer ([`write_loop`]), and this loop, which carries out phone commands and
+/// touches neither half of the socket.
 // Keep authenticated identity, pair generation, authority store, and security
 // control receiver explicit at this trust boundary.
 #[allow(clippy::too_many_arguments)]
@@ -1166,7 +1364,7 @@ async fn handle_client(
     peers: SharedPeers,
     push_ctx: Option<crate::push::PushCtx>,
     upload_cleanup: UploadCleanup,
-    mut security_rx: mpsc::Receiver<crate::active::ConnectionControl>,
+    security_rx: mpsc::Receiver<crate::active::ConnectionControl>,
 ) -> crate::error::HostResult<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1178,28 +1376,36 @@ async fn handle_client(
     // metadata still closes fail-closed; the next reconnect returns Revoked.
     if let Some(record) = peers.lock().await.revocation(&phone_device_id) {
         if record.pair_id == Some(pair_id) {
-            let _ = send_frame(
-                &mut writer,
-                &cipher,
-                &Frame::PairRevoked {
-                    pair_id: pair_id.0,
-                    event_id: record.event_id,
-                },
-            )
-            .await;
+            let notice = Frame::PairRevoked {
+                pair_id: pair_id.0,
+                event_id: record.event_id,
+            };
+            if send_frame(&mut writer, &cipher, &notice).await.is_ok() {
+                writer.finish(CLOSE_LINGER).await;
+            }
         }
         return Ok(());
     }
 
-    // All outbound Frames funnel through ONE bounded channel. Bounded so a slow
-    // phone (or stalled network) can't make a fast producer grow RAM without
-    // limit: when the queue fills, the background forwarders block on `send`,
-    // which makes the per-session output broadcast Lag instead - and a Lag is
-    // handled by resyncing scrollback (see `attach`), so memory stays bounded
-    // and the terminal stays coherent. Frames originated by THIS loop (snapshot
-    // on attach, rename's list) are written straight to the socket instead of
-    // enqueued, so the sole consumer can never deadlock waiting on itself.
-    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(OUT_QUEUE_FRAMES);
+    // Session output, events and downloads funnel through ONE bounded channel.
+    // Bounded so a slow phone (or stalled network) can't make a fast producer
+    // grow RAM without limit: when the queue fills, the background forwarders
+    // block on `send`, which makes the per-session output broadcast Lag instead -
+    // and a Lag is handled by resyncing scrollback (see `attach`), so memory
+    // stays bounded and the terminal stays coherent. Frames originated by THIS
+    // loop (snapshot on attach, rename's list) go through `direct`, which the
+    // writer serves first.
+    let (out_tx, out_rx) = mpsc::channel::<Frame>(OUT_QUEUE_FRAMES);
+    let (direct_tx, direct_rx) = mpsc::channel(DIRECT_QUEUE_BATCHES);
+    let direct = Direct(direct_tx);
+    let cipher = Arc::new(cipher);
+    let mut writing = ChildTask(tokio::spawn(write_loop(
+        writer,
+        cipher.clone(),
+        security_rx,
+        direct_rx,
+        out_rx,
+    )));
     let active_id = Arc::new(AtomicU64::new(0));
 
     // Manager events (session added/removed/activity) → outbound Frames.
@@ -1330,13 +1536,12 @@ async fn handle_client(
         });
     }
 
-    // Initial state is staged, not written directly. The biased select below
-    // always polls a queued revocation before these frames, so revocation can
-    // preempt disclosure even during connection startup.
+    // Initial state. The writer polls a queued revocation before every frame, so
+    // revocation can preempt disclosure even during connection startup.
     let initial_sessions = mgr.list().await;
-    let mut initial_frames = std::collections::VecDeque::from([Frame::SessionList {
+    let mut initial_frames = vec![Frame::SessionList {
         sessions: initial_sessions.clone(),
-    }]);
+    }];
     // Pending approvals are host-owned and survive a phone disconnect. Replay
     // every card immediately on reconnect so a notification tap can land on
     // the approval without first guessing which agent session to attach.
@@ -1344,7 +1549,7 @@ async fn handle_client(
         if let Some(session) = mgr.get(info.id).await {
             let workspace_scope = session.agent_workspace_scope();
             for (tool_call, options, category) in session.agent_permissions() {
-                initial_frames.push_back(Frame::PolicyPermissionRequest {
+                initial_frames.push(Frame::PolicyPermissionRequest {
                     id: info.id,
                     tool_call,
                     options,
@@ -1355,47 +1560,27 @@ async fn handle_client(
         }
     }
 
+    direct.send_all(initial_frames).await?;
+
     // Dedicated reader task: raw framed bytes → main loop. (Owns the read half,
     // so the main loop's select! can't cancel a read mid-frame.)
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(IN_QUEUE_FRAMES);
-    tokio::spawn(async move {
+    let _reading = ChildTask(tokio::spawn(async move {
         while let Ok(bytes) = reader.recv_raw().await {
             if in_tx.send(bytes).await.is_err() {
                 break;
             }
         }
-    });
+    }));
 
     let mut active: Option<JoinHandle<()>> = None;
     let mut transfers = Transfers::new(upload_cleanup);
     loop {
         tokio::select! {
             biased;
-            security = security_rx.recv() => {
-                match security {
-                    Some(crate::active::ConnectionControl::Revoked { pair_id, event_id }) => {
-                        // The tombstone was committed before this control was
-                        // queued. Best-effort notify over the authenticated
-                        // envelope, then close regardless of flush success.
-                        let _ = send_frame(
-                            &mut writer,
-                            &cipher,
-                            &Frame::PairRevoked { pair_id, event_id },
-                        )
-                        .await;
-                        break;
-                    }
-                    None => break,
-                }
-            }
-            // Inbound FIRST: phone commands are human-paced and must stay
-            // responsive even while output floods outbound. With outbound
-            // polled first, a flooding child (e.g. `yes`) kept the full
-            // out-queue Ready on every iteration - the forwarder refilled it
-            // during each send_frame await - so KillSession/Input were never
-            // polled and a runaway process could not be killed or Ctrl-C'd
-            // from the phone until its output paused. Inbound-first cannot
-            // starve outbound: inbound is bounded human input.
+            // The writer ends first only when the link broke or was revoked (its
+            // notice already sent). Either way no further command may run.
+            _ = &mut writing.0 => return Ok(()),
             bytes = in_rx.recv() => {
                 let Some(bytes) = bytes else { break; };
                 let env: SealedEnvelope = match postcard::from_bytes(&bytes) {
@@ -1431,15 +1616,12 @@ async fn handle_client(
                         match mgr.spawn_shell(cwd, title).await {
                             Ok(id) => {
                                 active_id.store(id.0, Ordering::Relaxed);
-                                attach(&mgr, id, &mut writer, &cipher, &out_tx, &mut active).await?;
+                                attach(&mgr, id, &direct, &out_tx, &mut active).await?;
                             }
                             // Report the failure (e.g. session limit) instead of
                             // dropping it silently.
                             Err(e) => {
-                                send_frame(
-                                    &mut writer,
-                                    &cipher,
-                                    &Frame::CommandError {
+                                direct.send(Frame::CommandError {
                                         message: format!("could not create session: {e}"),
                                     },
                                 )
@@ -1452,17 +1634,14 @@ async fn handle_client(
                         // silently doing nothing (the phone would just hang on a
                         // blank terminal).
                         if mgr.get(id).await.is_none() {
-                            send_frame(
-                                &mut writer,
-                                &cipher,
-                                &Frame::CommandError {
+                            direct.send(Frame::CommandError {
                                     message: "that session is no longer available".into(),
                                 },
                             )
                             .await?;
                         } else {
                             active_id.store(id.0, Ordering::Relaxed);
-                            attach(&mgr, id, &mut writer, &cipher, &out_tx, &mut active).await?;
+                            attach(&mgr, id, &direct, &out_tx, &mut active).await?;
                         }
                     }
                     Frame::Detach => {
@@ -1500,13 +1679,10 @@ async fn handle_client(
                             // Written directly (not enqueued): this loop is the
                             // sole queue consumer, so it must not send into a
                             // possibly-full queue and wait on itself.
-                            send_frame(&mut writer, &cipher, &Frame::SessionList { sessions }).await?;
+                            direct.send(Frame::SessionList { sessions }).await?;
                         } else {
                             // Rename of a session that's gone - no longer silent.
-                            send_frame(
-                                &mut writer,
-                                &cipher,
-                                &Frame::CommandError {
+                            direct.send(Frame::CommandError {
                                     message: "rename failed: that session no longer exists".into(),
                                 },
                             )
@@ -1545,7 +1721,7 @@ async fn handle_client(
                     Frame::ResumeStream => {
                         let id = SessionId(active_id.load(Ordering::Relaxed));
                         if id.0 != 0 {
-                            attach(&mgr, id, &mut writer, &cipher, &out_tx, &mut active).await?;
+                            attach(&mgr, id, &direct, &out_tx, &mut active).await?;
                         }
                     }
                     Frame::OutputResume { id, after_seq, generation } => {
@@ -1560,8 +1736,7 @@ async fn handle_client(
                                 id,
                                 after_seq,
                                 generation,
-                                &mut writer,
-                                &cipher,
+                                &direct,
                                 &out_tx,
                                 &mut active,
                             )
@@ -1595,16 +1770,16 @@ async fn handle_client(
                             .start_upload(id, path, size, mode, allow_outside_home)
                             .await
                         {
-                            send_frame(&mut writer, &cipher, &Frame::FileErr { id, reason }).await?;
+                            direct.send(Frame::FileErr { id, reason }).await?;
                         }
                     }
                     Frame::FileChunk { id, seq, bytes } => {
                         match transfers.upload_chunk(id, seq, bytes).await {
-                            Ok(Some(reply)) => send_frame(&mut writer, &cipher, &reply).await?,
+                            Ok(Some(reply)) => direct.send(reply).await?,
                             Ok(None) => {}
                             Err(reason) => {
                                 transfers.cancel_upload(id);
-                                send_frame(&mut writer, &cipher, &Frame::FileErr { id, reason }).await?;
+                                direct.send(Frame::FileErr { id, reason }).await?;
                             }
                         }
                     }
@@ -1613,7 +1788,7 @@ async fn handle_client(
                             Ok(done) => done,
                             Err(reason) => Frame::FileErr { id, reason },
                         };
-                        send_frame(&mut writer, &cipher, &reply).await?;
+                        direct.send(reply).await?;
                     }
                     Frame::FileRetry { id, from_seq } => {
                         transfers.retry_download(id, from_seq, out_tx.clone());
@@ -1665,10 +1840,7 @@ async fn handle_client(
                             });
                         }
                         None => {
-                            send_frame(
-                                &mut writer,
-                                &cipher,
-                                &Frame::PushRegisterAck {
+                            direct.send(Frame::PushRegisterAck {
                                     ok: false,
                                     detail: Some(
                                         "host has no push relay configured (set PORTTY_PUSH_RELAY_URL)"
@@ -1684,10 +1856,7 @@ async fn handle_client(
                         pair_id: claimed_pair_id,
                     } => {
                         if claimed_pair_id != pair_id.0 {
-                            send_frame(
-                                &mut writer,
-                                &cipher,
-                                &Frame::UnpairResult {
+                            direct.send(Frame::UnpairResult {
                                     request_id,
                                     pair_id: pair_id.0,
                                     committed: false,
@@ -1697,7 +1866,27 @@ async fn handle_client(
                             .await?;
                             continue;
                         }
-                        let result = peers.lock().await.revoke(&phone_device_id);
+                        // `revoke` persists a durable tombstone and then a
+                        // Required-durability credential cleanup - the same
+                        // fsync chain as the handshake commit, so the same
+                        // rule: it runs on the blocking pool, never on a
+                        // runtime worker holding the global peers mutex. (The
+                        // nearby `notify_revoked` push work already spawns for
+                        // the same class of reason.) The reply below still
+                        // waits for the durable outcome before telling the
+                        // phone it is unpaired.
+                        let revoke_peers = peers.clone();
+                        let revoked_peer = phone_device_id;
+                        let result = match tokio::task::spawn_blocking(move || {
+                            revoke_peers.blocking_lock().revoke(&revoked_peer)
+                        })
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(e) => Err(std::io::Error::other(format!(
+                                "revocation task failed: {e}"
+                            ))),
+                        };
                         match result {
                             Ok(record) => {
                                 if let Some(ctx) = &push_ctx {
@@ -1706,10 +1895,7 @@ async fn handle_client(
                                         ctx.notify_revoked(phone_device_id).await;
                                     });
                                 }
-                                send_frame(
-                                    &mut writer,
-                                    &cipher,
-                                    &Frame::UnpairResult {
+                                direct.send(Frame::UnpairResult {
                                         request_id,
                                         pair_id: pair_id.0,
                                         committed: true,
@@ -1721,10 +1907,7 @@ async fn handle_client(
                                 break;
                             }
                             Err(error) => {
-                                send_frame(
-                                    &mut writer,
-                                    &cipher,
-                                    &Frame::UnpairResult {
+                                direct.send(Frame::UnpairResult {
                                         request_id,
                                         pair_id: pair_id.0,
                                         committed: false,
@@ -1779,10 +1962,7 @@ async fn handle_client(
                             // assumed, so a phone never offers the operator a root
                             // that would then be refused.
                             RequestKind::ListTerminalRoots => {
-                                send_frame(
-                                    &mut writer,
-                                    &cipher,
-                                    &Frame::TerminalRoots {
+                                direct.send(Frame::TerminalRoots {
                                         req_id,
                                         roots: crate::workspace::terminal_roots(),
                                     },
@@ -1802,10 +1982,7 @@ async fn handle_client(
                                         .await;
                                         match listed {
                                             Ok(Ok((rel, names))) => {
-                                                send_frame(
-                                                    &mut writer,
-                                                    &cipher,
-                                                    &Frame::WorkspaceDirs { req_id, rel, names },
+                                                direct.send(Frame::WorkspaceDirs { req_id, rel, names },
                                                 )
                                                 .await?;
                                                 CommandOutcome::Ok { session: None }
@@ -1891,7 +2068,7 @@ async fn handle_client(
                                     }
                                 } else {
                                     active_id.store(id.0, Ordering::Relaxed);
-                                    attach(&mgr, id, &mut writer, &cipher, &out_tx, &mut active)
+                                    attach(&mgr, id, &direct, &out_tx, &mut active)
                                         .await?;
                                     CommandOutcome::Ok { session: Some(id) }
                                 }
@@ -1916,7 +2093,7 @@ async fn handle_client(
                             RequestKind::RenameSession { id, title } => {
                                 if mgr.rename(id, title).await {
                                     let sessions = mgr.list().await;
-                                    send_frame(&mut writer, &cipher, &Frame::SessionList { sessions })
+                                    direct.send(Frame::SessionList { sessions })
                                         .await?;
                                     CommandOutcome::Ok { session: Some(id) }
                                 } else {
@@ -1952,10 +2129,7 @@ async fn handle_client(
                                 .await;
                                 match listed {
                                     Ok(Ok((rel, names))) => {
-                                        send_frame(
-                                            &mut writer,
-                                            &cipher,
-                                            &Frame::WorkspaceDirs {
+                                        direct.send(Frame::WorkspaceDirs {
                                                 req_id,
                                                 rel,
                                                 names,
@@ -1981,10 +2155,7 @@ async fn handle_client(
                             // provider this host cannot launch.
                             RequestKind::ListAgentProviders => {
                                 let providers = mgr.agent_provider_availability().await;
-                                send_frame(
-                                    &mut writer,
-                                    &cipher,
-                                    &Frame::AgentProviders { req_id, providers },
+                                direct.send(Frame::AgentProviders { req_id, providers },
                                 )
                                 .await?;
                                 CommandOutcome::Ok { session: None }
@@ -2000,10 +2171,7 @@ async fn handle_client(
                                     Ok(Ok((rel, cwd))) => {
                                         let sessions =
                                             mgr.list_agent_sessions(cwd.clone()).await;
-                                        send_frame(
-                                            &mut writer,
-                                            &cipher,
-                                            &Frame::AgentSessions {
+                                        direct.send(Frame::AgentSessions {
                                                 req_id,
                                                 rel,
                                                 sessions,
@@ -2225,24 +2393,12 @@ async fn handle_client(
                                 },
                             },
                         };
-                        send_frame(&mut writer, &cipher, &Frame::CommandResult { req_id, outcome })
+                        direct.send(Frame::CommandResult { req_id, outcome })
                             .await?;
                     }
                     // Direction was checked above; these arms are unreachable
                     // for a conforming or malicious phone alike.
                     _ => unreachable!("phone frame direction checked before dispatch"),
-                }
-            }
-            // Outbound: session output, list updates, lifecycle events.
-            out = async {
-                match initial_frames.pop_front() {
-                    Some(frame) => Some(frame),
-                    None => out_rx.recv().await,
-                }
-            } => {
-                let Some(frame) = out else { break; };
-                if send_frame(&mut writer, &cipher, &frame).await.is_err() {
-                    break;
                 }
             }
         }
@@ -2251,7 +2407,11 @@ async fn handle_client(
     if let Some(h) = active {
         h.abort();
     }
-    let _ = writer.shutdown().await;
+    // Hang up the queue and let the writer send what this loop already said (an
+    // unpair result, a refusal) before the link closes. Bounded: a phone that
+    // stopped reading does not get to hold its serving slot.
+    drop(direct);
+    let _ = tokio::time::timeout(CLOSE_LINGER * 2, &mut writing.0).await;
     info!("phone disconnected");
     Ok(())
 }
@@ -2262,8 +2422,8 @@ async fn handle_client(
 /// Snapshot + subscription are taken ATOMICALLY (`snapshot_and_subscribe`) so no
 /// output produced during attach is lost or duplicated. A `ScreenReset` precedes
 /// the snapshot so the client renders it on a clean screen (not on top of old
-/// content). Both are written straight to the socket (this runs in the sole
-/// queue consumer, which must not enqueue-and-wait on itself). Live output goes
+/// content). They are queued as ONE batch on `direct`, which the writer sends back
+/// to back and ahead of everything else. Live output goes
 /// over the bounded `out_tx`, so a slow phone backpressures the forwarder - which
 /// makes the session broadcast Lag rather than growing RAM. A Lag is recovered
 /// the same way (reset + fresh snapshot), so the terminal stays coherent instead
@@ -2271,8 +2431,7 @@ async fn handle_client(
 async fn attach(
     mgr: &SessionManager,
     id: SessionId,
-    writer: &mut IrohWriter,
-    cipher: &EnvelopeCipher,
+    direct: &Direct,
     out_tx: &mpsc::Sender<Frame>,
     active: &mut Option<JoinHandle<()>>,
 ) -> crate::error::HostResult<()> {
@@ -2287,23 +2446,18 @@ async fn attach(
     // history; live updates arrive through ManagerEvent and are de-duplicated
     // by sequence number on the phone.
     if let Some(events) = session.agent_snapshot() {
-        send_frame(writer, cipher, &Frame::AgentSnapshot { id, events }).await?;
+        let mut frames = vec![Frame::AgentSnapshot { id, events }];
         let workspace_scope = session.agent_workspace_scope();
         for (tool_call, options, category) in session.agent_permissions() {
-            send_frame(
-                writer,
-                cipher,
-                &Frame::PolicyPermissionRequest {
-                    id,
-                    tool_call,
-                    options,
-                    category,
-                    workspace_scope,
-                },
-            )
-            .await?;
+            frames.push(Frame::PolicyPermissionRequest {
+                id,
+                tool_call,
+                options,
+                category,
+                workspace_scope,
+            });
         }
-        return Ok(());
+        return direct.send_all(frames).await;
     }
 
     // Atomic snapshot + subscription (no gap), then reset-then-snapshot direct.
@@ -2311,44 +2465,30 @@ async fn attach(
     // exceed the 1 MiB wire-frame limit, and the phone renders consecutive
     // Output frames for one session identically to one big frame.
     let (snap, through_seq, rx) = session.snapshot_and_subscribe();
-    send_frame(
-        writer,
-        cipher,
-        &Frame::ScreenReset {
-            id,
-            generation: host_generation(),
-        },
-    )
-    .await?;
+    let mut frames = vec![Frame::ScreenReset {
+        id,
+        generation: host_generation(),
+    }];
     // Authoritative size BEFORE the snapshot: the phone's match-width mode must
     // set its grid before it parses the snapshot bytes (the wire order is
     // preserved end-to-end, so this is race-free on the client).
     let (cols, rows) = session.size();
-    send_frame(writer, cipher, &Frame::SessionSize { id, cols, rows }).await?;
+    frames.push(Frame::SessionSize { id, cols, rows });
     for chunk in snap.chunks(SNAPSHOT_CHUNK_BYTES) {
-        send_frame(
-            writer,
-            cipher,
-            &Frame::Output {
-                id,
-                bytes: chunk.to_vec(),
-            },
-        )
-        .await?;
+        frames.push(Frame::Output {
+            id,
+            bytes: chunk.to_vec(),
+        });
     }
     // Empty sequence marker: the snapshot already contains every byte through
     // this boundary. The phone records it without rendering anything, so live
     // sequenced output can be resumed/de-duplicated after reconnect.
-    send_frame(
-        writer,
-        cipher,
-        &Frame::SequencedOutput {
-            id,
-            seq: through_seq,
-            bytes: Vec::new(),
-        },
-    )
-    .await?;
+    frames.push(Frame::SequencedOutput {
+        id,
+        seq: through_seq,
+        bytes: Vec::new(),
+    });
+    direct.send_all(frames).await?;
 
     // Live output forwarder (owns the pre-obtained receiver - no re-subscribe gap).
     *active = Some(spawn_live_forwarder(session, rx, out_tx.clone()));
@@ -2369,8 +2509,7 @@ async fn attach_resume(
     id: SessionId,
     after_seq: u64,
     client_generation: u64,
-    writer: &mut IrohWriter,
-    cipher: &EnvelopeCipher,
+    direct: &Direct,
     out_tx: &mpsc::Sender<Frame>,
     active: &mut Option<JoinHandle<()>>,
 ) -> crate::error::HostResult<()> {
@@ -2382,15 +2521,15 @@ async fn attach_resume(
     // session's ring and replay a delta onto an unrelated screen. Force a full
     // reset+snapshot attach when the generation doesn't match (gap #14).
     if client_generation != host_generation() {
-        return attach(mgr, id, writer, cipher, out_tx, active).await;
+        return attach(mgr, id, direct, out_tx, active).await;
     }
     // Agent sessions have no byte stream to resume; their structured history
     // replay is already idempotent (phone de-duplicates by event seq).
     if session.agent_snapshot().is_some() {
-        return attach(mgr, id, writer, cipher, out_tx, active).await;
+        return attach(mgr, id, direct, out_tx, active).await;
     }
     let Some((chunks, through_seq, rx)) = session.delta_since_and_subscribe(after_seq) else {
-        return attach(mgr, id, writer, cipher, out_tx, active).await;
+        return attach(mgr, id, direct, out_tx, active).await;
     };
     if let Some(h) = active.take() {
         h.abort();
@@ -2398,7 +2537,7 @@ async fn attach_resume(
     // Size first: an adopted session may have been resized while the phone was
     // away, and the client must set its grid before parsing the delta bytes.
     let (cols, rows) = session.size();
-    send_frame(writer, cipher, &Frame::SessionSize { id, cols, rows }).await?;
+    let mut frames = vec![Frame::SessionSize { id, cols, rows }];
     // Replay the delta coalesced into few frames; each carries the seq of the
     // last chunk it contains so the client's last-seen cursor stays exact.
     let mut merged: Vec<u8> = Vec::new();
@@ -2407,42 +2546,28 @@ async fn attach_resume(
         merged.extend_from_slice(&chunk.bytes);
         merged_seq = chunk.seq;
         if merged.len() >= SNAPSHOT_CHUNK_BYTES {
-            send_frame(
-                writer,
-                cipher,
-                &Frame::SequencedOutput {
-                    id,
-                    seq: merged_seq,
-                    bytes: std::mem::take(&mut merged),
-                },
-            )
-            .await?;
+            frames.push(Frame::SequencedOutput {
+                id,
+                seq: merged_seq,
+                bytes: std::mem::take(&mut merged),
+            });
         }
     }
     if !merged.is_empty() {
-        send_frame(
-            writer,
-            cipher,
-            &Frame::SequencedOutput {
-                id,
-                seq: merged_seq,
-                bytes: merged,
-            },
-        )
-        .await?;
+        frames.push(Frame::SequencedOutput {
+            id,
+            seq: merged_seq,
+            bytes: merged,
+        });
     }
     // Checkpoint marker: resume is complete through this boundary (also the
     // client's ack that the delta path - not a reset - was taken).
-    send_frame(
-        writer,
-        cipher,
-        &Frame::SequencedOutput {
-            id,
-            seq: through_seq,
-            bytes: Vec::new(),
-        },
-    )
-    .await?;
+    frames.push(Frame::SequencedOutput {
+        id,
+        seq: through_seq,
+        bytes: Vec::new(),
+    });
+    direct.send_all(frames).await?;
     *active = Some(spawn_live_forwarder(session, rx, out_tx.clone()));
     Ok(())
 }
@@ -2584,7 +2709,7 @@ async fn send_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use portty_protocol::{CommandOutcome, RequestKind};
+    use portty_protocol::{CommandOutcome, RequestKind, TransferId};
     use portty_transport::{run_client_handshake, ClientHandshake, Transport};
     use std::time::Duration;
 
@@ -2624,6 +2749,45 @@ mod tests {
                 actual: "PairingProof",
             }
         )));
+    }
+
+    #[test]
+    fn relay_url_env_selects_default_disabled_or_custom() {
+        // Unset / empty / whitespace / "default" → n0's public map.
+        for raw in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("default"),
+            Some("DEFAULT"),
+        ] {
+            let mode = relay_mode_from_value(raw);
+            assert!(
+                matches!(mode, RelayMode::Default),
+                "{raw:?} must select the default relays"
+            );
+        }
+        // Explicit off switches.
+        for raw in ["disabled", "None", "OFF"] {
+            assert!(matches!(
+                relay_mode_from_value(Some(raw)),
+                RelayMode::Disabled
+            ));
+        }
+        // A self-hosted relay URL (or several) becomes a custom map of that
+        // size. Relay URLs want a trailing dot for the cert SAN, but the parser
+        // accepts what it accepts - we only pin OUR behavior here.
+        let mode = relay_mode_from_value(Some(
+            "https://use1-1.relay.n0.iroh.link., https://euw-1.relay.n0.iroh.link.",
+        ));
+        assert!(matches!(mode, RelayMode::Custom(_)));
+        assert_eq!(mode.relay_map().len(), 2);
+
+        // A typo must not become "no relays": fall back to the default map.
+        assert!(matches!(
+            relay_mode_from_value(Some("htp:/not a url")),
+            RelayMode::Default
+        ));
     }
 
     /// Startup must arm NOTHING. This is the whole fix for "every daemon restart
@@ -2883,6 +3047,314 @@ mod tests {
             Ok(Err(e)) => panic!("request round-trip failed: {e}"),
             Err(_) => panic!("timed out"),
         }
+    }
+
+    /// A paired phone on a real iroh link to the real client loop.
+    struct PairedPhone {
+        tport: IrohTransport,
+        cipher: EnvelopeCipher,
+        mgr: SessionManager,
+        /// Revocation reaches the loop through here, as `active` sends it.
+        security: mpsc::Sender<crate::active::ConnectionControl>,
+        server: JoinHandle<crate::error::HostResult<()>>,
+        /// Kept alive for the link's lifetime; dropping either aborts it.
+        _endpoints: (iroh::Endpoint, iroh::Endpoint),
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    async fn paired_phone() -> PairedPhone {
+        let host_dir = tempfile::tempdir().unwrap();
+        let client_dir = tempfile::tempdir().unwrap();
+        let host_id = Identity::load_or_create(host_dir.path()).unwrap();
+        let client_id = Identity::load_or_create(client_dir.path()).unwrap();
+        let secret = PairingSecret::from_ticket_bytes([0x42; 16]);
+        let host_ep = build_endpoint(&host_id, RelayMode::Disabled).await.unwrap();
+        let client_ep = build_endpoint(&client_id, RelayMode::Disabled)
+            .await
+            .unwrap();
+        let port = host_ep
+            .bound_sockets()
+            .into_iter()
+            .find_map(|s| s.is_ipv4().then_some(s.port()))
+            .expect("ipv4 socket");
+        let host_addr = iroh::EndpointAddr::new(host_ep.id())
+            .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+
+        let mgr = SessionManager::new();
+        let (security, security_rx) = mpsc::channel(1);
+        let server = tokio::spawn({
+            let host_ep = host_ep.clone();
+            let host_did = host_id.device_id();
+            let host_secret = secret.clone();
+            let mgr = mgr.clone();
+            let dir = host_dir.path().to_path_buf();
+            async move {
+                let conn = host_ep.accept().await.expect("accept").await.expect("conn");
+                let mut tport = IrohTransport::accept(conn).await?;
+                let mut hs = ServerHandshake::new(host_did, "host".into())
+                    .with_unwindowed_pairing_secrets([host_secret]);
+                let outcome = run_server_handshake(&mut tport, &mut hs).await?;
+                confirm_server_handshake(&mut tport, &hs).await?;
+                let (upload_cleanup, _) = UploadCleanup::open(&dir)?;
+                handle_client(
+                    tport,
+                    outcome.cipher,
+                    mgr,
+                    outcome.peer_device_id,
+                    outcome.pair_id,
+                    Arc::new(AsyncMutex::new(PeerStore::load(&dir)?)),
+                    None,
+                    upload_cleanup,
+                    security_rx,
+                )
+                .await
+            }
+        });
+        let mut tport = IrohTransport::connect(&client_ep, host_addr).await.unwrap();
+        let mut hs = ClientHandshake::first_pair(client_id.device_id(), "phone".into(), secret);
+        let outcome = run_client_handshake(&mut tport, &mut hs).await.unwrap();
+        PairedPhone {
+            tport,
+            cipher: outcome.cipher,
+            mgr,
+            security,
+            server,
+            _endpoints: (host_ep, client_ep),
+            _dirs: (host_dir, client_dir),
+        }
+    }
+
+    /// Both ends sending in bulk at once must not freeze the link.
+    ///
+    /// The host's loop used to write to the socket itself, so while a write
+    /// waited for the phone to read, the host read nothing. The phone was built
+    /// the same way. With an upload and a download running together (or an
+    /// upload under a flooding terminal) each side filled the other's 4 MiB
+    /// window and then waited for it to read: neither ever did, and QUIC's
+    /// keepalives kept the dead link looking healthy. Corvux hit the same freeze
+    /// in its sync session (2026-12-12).
+    ///
+    /// The phone here is the RELEASED app's loop, which still stops reading while
+    /// it writes: a host that always reads is enough to free both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_transfers_both_ways_do_not_freeze_the_link() {
+        const SIZE: usize = 24 * 1024 * 1024;
+        let files = tempfile::tempdir().unwrap();
+        let source = files.path().join("from-host.bin");
+        let target = files.path().join("from-phone.bin");
+        std::fs::write(&source, vec![7u8; SIZE]).unwrap();
+        let content = vec![9u8; SIZE];
+
+        let phone = paired_phone().await;
+        let (mut writer, mut reader) = phone.tport.split();
+        let cipher = phone.cipher;
+
+        // The released app: uploads feed a 16-frame queue, a reader task feeds a
+        // 16-frame queue, and ONE loop serves both, outbound first.
+        let (out_tx, mut out_rx) = mpsc::channel::<Frame>(16);
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(16);
+        let reading = tokio::spawn(async move {
+            while let Ok(bytes) = reader.recv_raw().await {
+                if raw_tx.send(bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (down, up) = (TransferId(1), TransferId(2));
+        let feed = {
+            let (source, target) = (source.clone(), target.clone());
+            let checksum = *blake3::hash(&content).as_bytes();
+            let content = content.clone();
+            tokio::spawn(async move {
+                let get = Frame::FileGetReq {
+                    id: down,
+                    path: source.to_string_lossy().into_owned(),
+                    start_seq: 0,
+                    allow_outside_home: true,
+                };
+                out_tx.send(get).await.unwrap();
+                let put = Frame::FilePutReq {
+                    id: up,
+                    path: target.to_string_lossy().into_owned(),
+                    size: SIZE as u64,
+                    mode: None,
+                    allow_outside_home: true,
+                };
+                out_tx.send(put).await.unwrap();
+                for (seq, chunk) in content
+                    .chunks(portty_protocol::FILE_CHUNK_BYTES)
+                    .enumerate()
+                {
+                    let chunk = Frame::FileChunk {
+                        id: up,
+                        seq: seq as u64,
+                        bytes: chunk.to_vec(),
+                    };
+                    out_tx.send(chunk).await.unwrap();
+                }
+                let done = Frame::FileDone {
+                    id: up,
+                    size: SIZE as u64,
+                    checksum,
+                };
+                out_tx.send(done).await.unwrap();
+                // Hold the queue open: the app's never closes.
+                std::future::pending::<()>().await;
+            })
+        };
+
+        let (mut received, mut downloaded, mut uploaded) = (0usize, false, false);
+        let mut frozen = false;
+        while !(downloaded && uploaded) {
+            let step = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::select! {
+                    biased;
+                    Some(frame) = out_rx.recv() => {
+                        send_frame(&mut writer, &cipher, &frame).await.unwrap();
+                        // A phone's uplink is slower than loopback: about 8 MB/s.
+                        // Without this the upload never leaves the host a moment
+                        // to start writing, and the freeze does not show.
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    Some(bytes) = raw_rx.recv() => {
+                        let env: SealedEnvelope = postcard::from_bytes(&bytes).unwrap();
+                        match open_msg(&cipher, &env, b"").unwrap() {
+                            Frame::FileChunk { id, bytes, .. } if id == down => received += bytes.len(),
+                            Frame::FileDone { id, .. } if id == down => downloaded = true,
+                            Frame::FileDone { id, .. } if id == up => uploaded = true,
+                            Frame::FileErr { reason, .. } => panic!("transfer failed: {reason}"),
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await;
+            // One step is one frame; none for eight seconds means a dead link.
+            if step.is_err() {
+                frozen = true;
+                break;
+            }
+        }
+        feed.abort();
+        reading.abort();
+        assert!(
+            !frozen,
+            "the link froze: {received} of {SIZE} bytes down, upload finished: {uploaded}"
+        );
+        assert_eq!(received, SIZE);
+        assert_eq!(std::fs::read(&target).unwrap(), content);
+        drop((writer, phone.security));
+        let _ = phone.server.await;
+    }
+
+    /// The next frame from the host, or `None` once it has closed the link.
+    async fn next_frame(phone: &mut PairedPhone) -> Option<Frame> {
+        let env: SealedEnvelope = tokio::time::timeout(Duration::from_secs(10), phone.tport.recv())
+            .await
+            .expect("the host neither sent a frame nor closed the link")
+            .ok()?;
+        Some(open_msg(&phone.cipher, &env, b"").unwrap())
+    }
+
+    /// A batch goes out whole and first: live output queued earlier must not be
+    /// drawn between a screen reset and its snapshot, or it lands on the freshly
+    /// cleared screen as garbage.
+    #[tokio::test]
+    async fn a_batch_is_never_split_by_other_output() {
+        let (direct_tx, mut direct_rx) = mpsc::channel(DIRECT_QUEUE_BATCHES);
+        let (out_tx, mut out_rx) = mpsc::channel(OUT_QUEUE_FRAMES);
+        let blip = |id| Frame::ActivityBlip { id: SessionId(id) };
+        out_tx.send(blip(1)).await.unwrap();
+        out_tx.send(blip(2)).await.unwrap();
+        let direct = Direct(direct_tx);
+        direct
+            .send_all(vec![blip(10), blip(11), blip(12)])
+            .await
+            .unwrap();
+        direct.send(blip(13)).await.unwrap();
+
+        let mut batch = std::collections::VecDeque::new();
+        let mut order = Vec::new();
+        for _ in 0..6 {
+            match next_outbound(&mut batch, &mut direct_rx, &mut out_rx).await {
+                Some(Frame::ActivityBlip { id }) => order.push(id.0),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(order, [10, 11, 12, 13, 1, 2]);
+
+        // The command loop hanging up ends the writer even while forwarders still
+        // hold the other queue open, but only after its last words are out.
+        direct.send(blip(14)).await.unwrap();
+        drop(direct);
+        assert!(matches!(
+            next_outbound(&mut batch, &mut direct_rx, &mut out_rx).await,
+            Some(Frame::ActivityBlip { id: SessionId(14) })
+        ));
+        assert!(next_outbound(&mut batch, &mut direct_rx, &mut out_rx)
+            .await
+            .is_none());
+    }
+
+    /// A revoked phone is told so, and hears nothing after that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_revoked_phone_gets_the_notice_and_then_nothing() {
+        let mut phone = paired_phone().await;
+        assert!(matches!(
+            next_frame(&mut phone).await,
+            Some(Frame::SessionList { .. })
+        ));
+        let (pair_id, event_id) = ([7; 16], [8; 16]);
+        phone
+            .security
+            .send(crate::active::ConnectionControl::Revoked { pair_id, event_id })
+            .await
+            .unwrap();
+        // Session news after the revocation must not reach the phone.
+        let late = phone.mgr.spawn_shell(None, None).await.unwrap();
+        assert!(matches!(
+            next_frame(&mut phone).await,
+            Some(Frame::PairRevoked { pair_id: p, event_id: e }) if p == pair_id && e == event_id
+        ));
+        assert!(
+            next_frame(&mut phone).await.is_none(),
+            "the link must close"
+        );
+        phone.server.await.unwrap().unwrap();
+        phone.mgr.kill(late).await;
+    }
+
+    /// The answer to "remove this computer" is the last thing the host says before
+    /// it hangs up; closing must not overtake it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_reply_arrives_before_the_link_closes() {
+        let mut phone = paired_phone().await;
+        // Refused (no such generation), then the phone stops sending: the reply
+        // has to survive the shutdown it races with.
+        let ask = Frame::UnpairSelf {
+            request_id: 5,
+            pair_id: [0; 16],
+        };
+        let sealed = seal_msg(&phone.cipher, &ask, b"").unwrap();
+        phone.tport.send(&sealed).await.unwrap();
+        let bogus = SealedEnvelope {
+            nonce: [0; 24],
+            ciphertext: vec![0; 32],
+        };
+        phone.tport.send(&bogus).await.unwrap();
+        let mut answered = false;
+        while let Some(frame) = next_frame(&mut phone).await {
+            answered |= matches!(
+                frame,
+                Frame::UnpairResult {
+                    request_id: 5,
+                    committed: false,
+                    ..
+                }
+            );
+        }
+        assert!(answered, "the reply was lost when the link closed");
+        phone.server.await.unwrap().unwrap();
     }
 
     /// One dialer must not be able to hold every half-open slot. Before the

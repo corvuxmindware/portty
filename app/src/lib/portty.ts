@@ -1,6 +1,60 @@
 // Tauri command + event wrappers for the Portty core.
-import { invoke, Channel } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { invoke as coreInvoke, Channel } from "@tauri-apps/api/core";
+import { listen as coreListen, type UnlistenFn } from "@tauri-apps/api/event";
+import { DemoHost } from "./demoHost";
+
+// ── The demo switch ─────────────────────────────────────────────────
+// Every command and event of the app passes through the two functions below, so
+// this is the one place where the built-in demo stands in for a real computer
+// (lib/demoHost.ts). While it is on, the Rust core gets nothing except what is
+// listed here, and nothing the core says reaches the screens.
+let demo: DemoHost | null = null;
+
+/** About's version number and links to our own pages: neither needs a computer. */
+const CORE_ONLY = new Set(["app_info", "open_external_url"]);
+
+const invoke = <T>(command: string, args?: Record<string, unknown>): Promise<T> =>
+  demo && !CORE_ONLY.has(command)
+    ? (demo.call(command, args ?? {}) as Promise<T>)
+    : coreInvoke<T>(command, args);
+
+type Handler = (event: { payload: unknown }) => void;
+const demoHandlers = new Map<string, Set<Handler>>();
+
+const listen = async <T>(
+  event: string,
+  handler: (event: { payload: T }) => void,
+): Promise<UnlistenFn> => {
+  const forDemo = handler as Handler;
+  const registered = demoHandlers.get(event) ?? new Set<Handler>();
+  demoHandlers.set(event, registered.add(forDemo));
+  const unlisten = await coreListen<T>(event, (e) => {
+    if (!demo) handler(e);
+  });
+  return () => {
+    registered.delete(forDemo);
+    unlisten();
+  };
+};
+
+/** Swap the make-believe computer in and drop any real link. Connect to it
+ *  afterwards with `reconnect`, like to any saved computer.
+ *
+ *  Swapped BEFORE the link is dropped: the core announces that drop, and a screen
+ *  that heard it would start reconnecting to the real computer. */
+export const startDemo = async (): Promise<void> => {
+  if (demo) return;
+  demo = new DemoHost((event, payload) => {
+    for (const handler of [...(demoHandlers.get(event) ?? [])]) handler({ payload });
+  });
+  await coreInvoke("disconnect").catch(() => undefined);
+};
+
+/** Swap the real core back in. Nothing the demo still had planned arrives. */
+export const stopDemo = (): void => {
+  demo?.stop();
+  demo = null;
+};
 
 export type SessionKind = "shell" | "agent";
 export type SessionSource = "spawned" | "adopted";
@@ -292,6 +346,7 @@ export const pair = (
   onSize: SizeCb,
   secretPhrase?: string,
 ): Promise<void> =>
+  // Pairing is always with a real computer: in the demo this is refused.
   invoke<void>("pair", {
     ticket,
     secretPhrase: secretPhrase ?? null,
@@ -306,7 +361,9 @@ export const pair = (
 /// worked out from the typed Rust error (src-tauri/src/connect_error.rs).
 /// Read them with `friendlyError` (lib/friendlyError.ts).
 export const reconnect = (onOutput: OutputCb, onSize: SizeCb, host?: string): Promise<void> =>
-  invoke<void>("reconnect", { onOutput: outputChannel(onOutput, onSize), host: host ?? null });
+  demo
+    ? demo.connect(onOutput, onSize)
+    : invoke<void>("reconnect", { onOutput: outputChannel(onOutput, onSize), host: host ?? null });
 
 /// One saved laptop (host picker). `id` is the full device-id hex. `name` is
 /// what to display - the nickname the user set, else the hostname the host

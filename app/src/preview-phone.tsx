@@ -4,6 +4,13 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import App from "./App";
 import { BiometricGate } from "./BiometricGate";
+import { recorded, screenBytes, type ScreenName } from "./lib/fixtures/screens";
+import {
+  SAMPLE_AGENT_COLS,
+  SAMPLE_AGENT_DOT,
+  SAMPLE_AGENT_ROWS,
+  SampleAgentTerminal,
+} from "./lib/sampleAgentTerminal";
 import type {
   AgentPermission,
   AgentTimelineEvent,
@@ -42,7 +49,8 @@ const storageGet = Storage.prototype.getItem;
 const storageSet = Storage.prototype.setItem;
 const storageRemove = Storage.prototype.removeItem;
 const isFixtureKey = (key: string) =>
-  key === "portty.biometric.enabled" || key.includes(HOST_ID) || key.includes(OTHER_HOST_ID);
+  key === "portty.biometric.enabled" ||
+  key === "portty:text-mode-auto" || key.includes(HOST_ID) || key.includes(OTHER_HOST_ID);
 Storage.prototype.getItem = function getPreviewItem(key: string): string | null {
   return isFixtureKey(key) ? (fixtureStorage.get(key) ?? null) : storageGet.call(this, key);
 };
@@ -114,17 +122,27 @@ const savedHosts: SavedHost[] = [
 ];
 
 const disconnectedAtBoot = new Set([
+  "pair-invalid",
   "home-disconnected",
   "home-first-run",
+  "demo-home",
+  "demo-terminal",
+  "demo-text",
+  "demo-agent",
   "pair",
   "pair-node-id",
   "pair-confirm",
 ]);
 
 const emptySessionScenarios = new Set([
+  "pair-invalid",
   "home-empty",
   "home-disconnected",
   "home-first-run",
+  "demo-home",
+  "demo-terminal",
+  "demo-text",
+  "demo-agent",
   "pair",
   "pair-node-id",
   "pair-confirm",
@@ -215,8 +233,129 @@ function terminalText(fullScreen: boolean): string {
   ].join("");
 }
 
+/** The session the sample agent is shown in; null in every other scenario. */
+let agentSession: number | null = null;
+const agent = new SampleAgentTerminal(
+  {
+    conversation: [
+      "▐▛█▜▌  Coding agent",
+      "",
+      "❯ why does pairing break after a dropped message?",
+      "",
+      `${SAMPLE_AGENT_DOT} The host commits the next token before the phone has confirmed it. A phone that misses that`,
+      "  one message keeps the old token and is refused every time after that.",
+      "",
+      "  Two ways to fix it:",
+      "",
+      "  1. Accept the previous token \u001b[1monce more\u001b[0m",
+      "  2. Commit only after the phone confirms",
+      "",
+      `${SAMPLE_AGENT_DOT} \u001b[1mUpdate\u001b[0m(crates/transport/src/handshake.rs)`,
+      "  ⎿  Added 1 line, removed 1 line",
+      "       41 \u001b[48;2;74;32;41m-peers.commit(next_token);\u001b[0m",
+      "       41 \u001b[48;2;34;60;38m+peers.commit_with_grace(next_token, proved);\u001b[0m",
+      "",
+    ],
+    command: "cargo test -p portty-transport",
+    purpose: "Run the transport tests",
+    options: [
+      "1. Yes",
+      "2. Yes, and don't ask again for cargo test commands in this project",
+      "3. No",
+    ],
+    rejectOption: 2,
+    allowed: [
+      `${SAMPLE_AGENT_DOT} \u001b[1mBash\u001b[0m(cargo test -p portty-transport)`,
+      "  ⎿  test result: ok. 27 passed; 0 failed",
+    ],
+    rejected: [`${SAMPLE_AGENT_DOT} Okay, I did not run it.`],
+    done: ["⏺ Done. A phone that missed the message can now reconnect.", "", "✻ Worked for 12s"],
+    footer: "  manual mode on      ? for shortcuts",
+  },
+  { asking: scenario === "terminal-text-ask", draft: "now run the" },
+);
+
+/** Real screens of other agents (lib/fixtures): one per highlighted option, then
+ *  what stands there once the question is answered. */
+const RECORDED: Record<string, { asking: ScreenName[]; answered: ScreenName }> = {
+  "terminal-text-opencode": {
+    asking: ["opencode-edit", "opencode-edit-always", "opencode-edit-reject"],
+    answered: "opencode-edited",
+  },
+  "terminal-text-codex": {
+    asking: ["codex-permission", "codex-permission-always", "codex-permission-no"],
+    answered: "codex-permitted",
+  },
+};
+const recording = RECORDED[scenario];
+let recordedOption = 0;
+function recordedInput(keys: string): void {
+  if (!recording || agentSession === null || recordedOption < 0) return;
+  const count = (key: string) => keys.split(key).length - 1;
+  const moved = count("\u001b[B") + count("\u001b[C") - count("\u001b[A") - count("\u001b[D");
+  recordedOption = Math.min(recording.asking.length - 1, Math.max(0, recordedOption + moved));
+  if (keys.endsWith("\r")) recordedOption = -1;
+  const screen = recording.asking[recordedOption] ?? recording.answered;
+  channel?.onmessage(framed(0, agentSession, new TextEncoder().encode(screenBytes(screen))));
+}
+
+/** A full-screen program with boxes side by side, which nothing here knows. */
+function panelScreen(): string {
+  const box = (title: string, width: number, height: number, lines: string[]) => [
+    `╭─${title}${"─".repeat(width - title.length - 3)}╮`,
+    ...Array.from({ length: height - 2 }, (_, i) => `│${(lines[i] ?? "").padEnd(width - 2)}│`),
+    `╰${"─".repeat(width - 2)}╯`,
+  ];
+  const left = [
+    ...box("[1]─Status", 38, 3, [" ✓ portty → main"]),
+    ...box("[2]─Files", 38, 8, [" M crates/transport/src/handshake.rs", " M app/src/App.tsx", "?? notes.md"]),
+    ...box("[3]─Branches", 38, 7, [" * main", "   release/ios-1.32"]),
+  ];
+  const right = box("Unstaged changes", 82, left.length, [
+    " diff --git a/crates/transport/src/handshake.rs b/crates/transport/src/handshake.rs",
+    " @@ -39,7 +39,7 @@ impl Handshake {",
+    "      let proved = self.verify(&hello)?;",
+    " -    peers.commit(next_token);",
+    " +    peers.commit_with_grace(next_token, proved);",
+    "      Ok(proved)",
+  ].map((line) => line.slice(0, 80)));
+  const rows = left.map((line, i) => line + right[i]);
+  rows.push(" Commit: c | Stash: s | Discard: d | Keys: ? | Quit: q");
+  return `\u001b[?1049h\u001b[?25l\u001b[H\u001b[2J${rows.join("\r\n")}`;
+}
+
+function agentInput(keys: string): void {
+  if (agentSession === null) return;
+  agent.input(keys);
+  channel?.onmessage(framed(0, agentSession, new TextEncoder().encode(agent.screen())));
+}
+
 function streamTerminal(id: number): void {
   if (!channel || scenario === "terminal-attaching") return;
+  if (scenario === "terminal-text" || scenario === "terminal-text-ask") {
+    channel.onmessage(framed(1, id));
+    channel.onmessage(sizeFrame(id, SAMPLE_AGENT_COLS, SAMPLE_AGENT_ROWS));
+    agentSession = id;
+    channel.onmessage(
+      framed(0, id, new TextEncoder().encode(agent.screen())),
+    );
+    return;
+  }
+  if (recording) {
+    const screen = recording.asking[0]!;
+    const { cols, rows } = recorded(screen);
+    channel.onmessage(framed(1, id));
+    channel.onmessage(sizeFrame(id, cols, rows));
+    agentSession = id;
+    channel.onmessage(framed(0, id, new TextEncoder().encode(screenBytes(screen))));
+    return;
+  }
+  if (scenario === "terminal-text-app") {
+    channel.onmessage(framed(1, id));
+    channel.onmessage(sizeFrame(id, 120, 38));
+    channel.onmessage(framed(0, id, new TextEncoder().encode(panelScreen())));
+    return;
+  }
   const fullScreen = scenario === "terminal-full-screen";
   channel.onmessage(framed(1, id));
   channel.onmessage(sizeFrame(id, fullScreen ? 120 : 96, fullScreen ? 38 : 32));
@@ -489,6 +628,7 @@ function pendingPermissions(): AgentPermission[] {
         permission("edit-css", "Edit app/src/styles.css", "write", "Always Allow Edit(app/**)"),
       ];
     case "agent-permission-routine":
+    case "agent-permission-context":
     case "agent-permission-standing":
       // Deliberately repeated: this is the fixture that exercises
       // `dedupePermissionLabel`, which collapses an adapter's own duplicated
@@ -536,9 +676,21 @@ function previewFailure(command: string): unknown {
   return null;
 }
 
+/* Wear the chosen device's user agent, so what depends on the phone (its settings
+   screen's name, the download button) is what that phone shows. The two download
+   states are Android's whatever the frame: iPhones have no such button. */
+const showsDownload = scenario === "terminal-transfer" || scenario === "terminal-transfer-error";
+const userAgent = device.startsWith("iphone") && !showsDownload
+  ? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
+  : device === "android"
+    ? "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36"
+    : null;
+if (userAgent) {
+  Object.defineProperty(navigator, "userAgent", { configurable: true, get: () => userAgent });
+}
+
 /* No real camera in the workbench: refuse it the way a phone whose owner said
-   no does, and wear the chosen device's user agent so the message names that
-   platform's settings screen. */
+   no does. */
 if (scenario === "pair-camera-denied") {
   Object.defineProperty(navigator, "mediaDevices", {
     configurable: true,
@@ -547,12 +699,6 @@ if (scenario === "pair-camera-denied") {
       enumerateDevices: () => Promise.resolve([]),
     },
   });
-  const userAgent = device.startsWith("iphone")
-    ? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
-    : device === "android"
-      ? "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36"
-      : null;
-  if (userAgent) Object.defineProperty(navigator, "userAgent", { configurable: true, get: () => userAgent });
 }
 
 function attach(id: number): void {
@@ -584,7 +730,7 @@ mockIPC(
         return null;
       case "list_hosts":
         // A brand-new install: nothing paired, so Home shows the setup card.
-        if (scenario === "home-first-run") return [];
+        if (scenario === "home-first-run" || scenario.startsWith("demo-")) return [];
         // The first-run case gets a host with NO default, so the "nothing starred
         // yet" sheet is reviewable instead of only the already-configured one.
         return scenario === "home-terminal-folder-first-star"
@@ -629,10 +775,13 @@ mockIPC(
       case "resume_output":
         attach(args.id as number);
         return undefined;
+      case "input":
+        if (recording) recordedInput(args.data as string);
+        else agentInput(args.data as string);
+        return null;
       case "detach":
       case "pause_stream":
       case "resume_stream":
-      case "input":
       case "agent_prompt":
       case "agent_cancel":
       case "agent_set_mode":
@@ -1011,6 +1160,29 @@ async function driveScenario(): Promise<void> {
   }
 
   switch (scenario) {
+    case "home-session-end-confirm":
+      (await waitFor(() => document.querySelector<HTMLButtonElement>('[aria-label="End project-portty"]'))).click();
+      await waitFor(() => document.querySelector(".portty-session-confirm"));
+      break;
+    case "agent-permission-context":
+      await openAgent();
+      await waitFor(() => document.querySelector(".portty-agent-permission"));
+      await clickText(".portty-approval-context-toggle", "Show conversation");
+      break;
+    case "terminal-draft": {
+      await openTerminal();
+      const field = await waitFor(() => document.querySelector<HTMLInputElement>(".portty-cmdbar-input"));
+      field.value = "cargo test --workspace";
+      field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+      break;
+    }
+    case "agent-draft": {
+      await openAgent();
+      const field = await waitFor(() => document.querySelector<HTMLTextAreaElement>(".portty-agent-composer textarea"));
+      field.value = "Review the mobile UI changes.\nKeep terminal input and approval scope unchanged.";
+      field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+      break;
+    }
     case "home-connected":
       await waitFor(() =>
         document.querySelectorAll(".portty-session-card").length === sessions.length
@@ -1024,11 +1196,27 @@ async function driveScenario(): Promise<void> {
     case "home-disconnected":
       await waitFor(() => byText("button", "Reconnect"));
       break;
-    // Waits for the card's command line: the card only renders once the saved
-    // hosts have been read and found empty.
+    // Waits for the card's setup-guide button: the card only renders once the
+    // saved hosts have been read and found empty.
     case "home-first-run":
-      await waitFor(() => document.querySelector(".portty-setup-command code"));
+      await waitFor(() => document.querySelector(".portty-setup-guide"));
       break;
+    // The app's own demo (lib/demoHost.ts), not a fixture: entered by its button.
+    case "demo-home":
+    case "demo-terminal":
+    case "demo-text":
+    case "demo-agent": {
+      await clickText("button", "Try the demo");
+      const session = {
+        "demo-home": null,
+        "demo-terminal": "my-website",
+        "demo-text": "Agent in a terminal",
+        "demo-agent": "Fix the contact form",
+      }[scenario];
+      if (session) await clickText(".portty-session-open", session);
+      else await waitFor(() => document.querySelector(".portty-session-card"));
+      break;
+    }
     case "home-host-menu":
       (await waitFor(() => document.querySelector<HTMLButtonElement>('[aria-label="Switch host"]'))).click();
       break;
@@ -1086,10 +1274,16 @@ async function driveScenario(): Promise<void> {
       await waitFor(() => byText(".portty-dir-entry", "Documents"));
       break;
     case "pair":
+    case "pair-invalid":
     case "pair-node-id":
     case "pair-confirm": {
       await clickText("button", "Connect to a host");
       await waitFor(() => document.querySelector(".portty-card"));
+      if (scenario === "pair-invalid") {
+        const field = await waitFor(() => document.querySelector<HTMLTextAreaElement>(".portty-field textarea"));
+        field.value = "incomplete setup code";
+        field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+      }
       if (scenario === "pair-node-id") {
         const ticket = await waitFor(() => document.querySelector<HTMLTextAreaElement>(".portty-field textarea"));
         ticket.value = "a".repeat(64);
@@ -1125,6 +1319,22 @@ async function driveScenario(): Promise<void> {
     case "terminal-match":
       await openTerminal();
       (await waitFor(() => byText(".portty-mode-btn", "Fit"))).click();
+      (await waitFor(() => byText(".portty-mode-btn", "Text"))).click();
+      break;
+    // Nobody taps the mode button here: an agent's screen opens as text by itself.
+    case "terminal-text":
+    case "terminal-text-ask":
+    case "terminal-text-opencode":
+    case "terminal-text-codex":
+      await openTerminal();
+      await waitFor(() => document.querySelector(".portty-reader-block"));
+      break;
+    // Any other program is read as text when asked to.
+    case "terminal-text-app":
+      await openTerminal();
+      await waitFor(() => document.querySelector(".portty-cmdbar-hint"));
+      (await waitFor(() => document.querySelector<HTMLElement>(".portty-mode-btn"))).click();
+      await waitFor(() => document.querySelector(".portty-reader-block"));
       break;
     case "terminal-full-screen":
       await openTerminal();
@@ -1216,7 +1426,7 @@ async function driveScenario(): Promise<void> {
       // Standing grants live behind the "Remember this decision…" disclosure -
       // open it, then arm the grant.
       (
-        await waitFor(() => document.querySelector<HTMLButtonElement>(".portty-agent-permission-actions .is-grants"))
+        await waitFor(() => document.querySelector<HTMLButtonElement>(".portty-agent-permission-secondary .is-grants"))
       ).click();
       (
         await waitFor(() => document.querySelector<HTMLButtonElement>(".portty-agent-permission-grants .is-standing"))

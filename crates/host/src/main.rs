@@ -547,6 +547,8 @@ fn pid_path(dir: &std::path::Path) -> PathBuf {
 #[cfg(unix)]
 pub(crate) fn pid_alive(pid: u32) -> bool {
     // kill(pid, 0) probes existence without delivering a signal.
+    // SAFETY: signal 0 performs no action, `pid` is a plain integer, and the
+    // call takes no pointers into this task's memory.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 #[cfg(windows)]

@@ -15,12 +15,16 @@ use tokio::sync::mpsc;
 
 /// Completed/active downloads a connection remembers for `FileRetry`. Bounded:
 /// without a cap the per-connection map grew one entry per download forever.
-const MAX_REMEMBERED_DOWNLOADS: usize = 8;
+/// Each entry is a `PathBuf`, so 32 entries cost a few KiB - the cap exists to
+/// bound the map, not memory. 8 was too tight in practice: after eight later
+/// transfers a phone returning to an interrupted download lost its resume
+/// context and restarted from chunk 0.
+const MAX_REMEMBERED_DOWNLOADS: usize = 32;
 /// One authenticated connection may transfer a handful of files concurrently,
 /// but cannot pin an unbounded number of tasks or open temporary files.
 const MAX_ACTIVE_TRANSFERS: usize = 4;
 /// Safe out-of-box disk valve. Operators that intentionally move larger files
-/// may raise it, or explicitly set 0 for unlimited.
+/// may raise it, or explicitly set `PORTTY_MAX_TRANSFER_BYTES=unlimited`.
 const DEFAULT_MAX_TRANSFER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const PENDING_UPLOADS_RECORD: &str = "pending-uploads.json";
 
@@ -251,15 +255,49 @@ async fn move_file_replace_write_through(temporary: &Path, target: &Path) -> std
     .map_err(std::io::Error::other)?
 }
 
+/// Parse `PORTTY_MAX_TRANSFER_BYTES` (SE-04). The cap is a security
+/// valve, so a value that cannot be honored safely never silently
+/// disables it: `0` historically meant "unlimited" but is exactly what a
+/// placeholder or typo produces, so unlimited now requires the explicit
+/// word `unlimited` (logged), while `0` and unparseable values fall back
+/// to the default (logged, with the fix spelled out). This matches every
+/// other knob in the daemon, which clamps rather than disabling.
+fn max_transfer_bytes_from(raw: Option<&str>) -> u64 {
+    let Some(raw) = raw else {
+        return DEFAULT_MAX_TRANSFER_BYTES;
+    };
+    let value = raw.trim();
+    if value.eq_ignore_ascii_case("unlimited") || value.eq_ignore_ascii_case("none") {
+        tracing::warn!("PORTTY_MAX_TRANSFER_BYTES=unlimited: the per-transfer size cap is OFF");
+        return 0;
+    }
+    match value.parse::<u64>() {
+        Ok(n) if n > 0 => n,
+        Ok(_) => {
+            tracing::warn!(
+                "PORTTY_MAX_TRANSFER_BYTES={value:?} reads as 0, which no longer disables \
+                 the cap (too easy to set by mistake); using the default \
+                 {DEFAULT_MAX_TRANSFER_BYTES}. Set =unlimited to remove the cap on purpose"
+            );
+            DEFAULT_MAX_TRANSFER_BYTES
+        }
+        Err(_) => {
+            tracing::warn!(
+                "PORTTY_MAX_TRANSFER_BYTES={value:?} is not a number; using the default \
+                 {DEFAULT_MAX_TRANSFER_BYTES}"
+            );
+            DEFAULT_MAX_TRANSFER_BYTES
+        }
+    }
+}
+
 impl Transfers {
     pub fn new(cleanup: UploadCleanup) -> Self {
         let home = directories::UserDirs::new()
             .map(|dirs| dirs.home_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        let max_transfer_bytes = std::env::var("PORTTY_MAX_TRANSFER_BYTES")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(DEFAULT_MAX_TRANSFER_BYTES);
+        let max_transfer_bytes =
+            max_transfer_bytes_from(std::env::var("PORTTY_MAX_TRANSFER_BYTES").ok().as_deref());
         Self::with_home_and_cleanup(home, max_transfer_bytes, Some(cleanup))
     }
 
@@ -758,6 +796,27 @@ mod tests {
             }
         }
         (first_seq, bytes, checksum, size)
+    }
+
+    #[test]
+    fn max_transfer_bytes_never_silently_disables() {
+        // SE-04: the cap is a security valve, so no value can turn it off by
+        // accident - only the explicit word "unlimited" removes it.
+        assert_eq!(max_transfer_bytes_from(None), DEFAULT_MAX_TRANSFER_BYTES);
+        assert_eq!(max_transfer_bytes_from(Some("123456")), 123456);
+        assert_eq!(max_transfer_bytes_from(Some(" 123456 ")), 123456);
+        assert_eq!(
+            max_transfer_bytes_from(Some("0")),
+            DEFAULT_MAX_TRANSFER_BYTES,
+            "0 is the placeholder/typo shape and must not disable the cap"
+        );
+        assert_eq!(
+            max_transfer_bytes_from(Some("garbage")),
+            DEFAULT_MAX_TRANSFER_BYTES
+        );
+        assert_eq!(max_transfer_bytes_from(Some("unlimited")), 0);
+        assert_eq!(max_transfer_bytes_from(Some("UNLIMITED")), 0);
+        assert_eq!(max_transfer_bytes_from(Some("none")), 0);
     }
 
     #[tokio::test]

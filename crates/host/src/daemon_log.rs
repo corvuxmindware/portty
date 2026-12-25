@@ -149,7 +149,25 @@ fn open_owner_only(path: &Path, append: bool) -> std::io::Result<std::fs::File> 
         // 0600 from creation, and never written through a planted symlink.
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(path)?;
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && path.exists() => {
+            // Replacing the parent directory's DACL (`prepare_secret_dir`, a
+            // moment ago) makes Windows auto-inherit strip this file's
+            // inherited ACEs in the same change, so an older log can be left
+            // with an empty DACL: no data access for anyone, not even us. The
+            // owner keeps an implicit right to rewrite the DACL, so re-grant
+            // ourselves once by name and retry. Tightening in place is this
+            // module's answer to older installs; refusing to start is not.
+            // (The data dir is owner-only, which is what contains the
+            // by-name race the credential paths care about; a log is not a
+            // credential.)
+            portty_transport::secure::restrict_to_current_user(path)?;
+            options.open(path)?
+        }
+        Err(e) => return Err(e),
+    };
     // `mode` only applies to a new file; an older one is tightened here.
     portty_transport::secure::restrict_open_file_to_current_user(&file, path)?;
     Ok(file)

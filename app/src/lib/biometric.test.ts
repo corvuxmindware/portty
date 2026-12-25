@@ -5,15 +5,16 @@ import type { Status } from "@tauri-apps/plugin-biometric";
 // makes the fn available to the (hoisted) mock factory without a TDZ. Only the
 // async `biometricAvailability` touches `checkStatus`; the security-critical
 // mapping is the pure `classifyBioStatus`, tested directly (no rejection mock).
-const { checkStatus, invoke } = vi.hoisted(() => ({
+const { checkStatus, invoke, isTauri } = vi.hoisted(() => ({
   checkStatus: vi.fn(),
   invoke: vi.fn(),
+  isTauri: vi.fn(() => false),
 }));
 vi.mock("@tauri-apps/plugin-biometric", () => ({
   checkStatus,
   authenticate: vi.fn(),
 }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri }));
 
 import { biometricAvailability, classifyBioStatus, mustGate } from "./biometric";
 
@@ -58,6 +59,7 @@ describe("biometricAvailability - a failing status call is not a free pass", () 
   beforeEach(() => {
     checkStatus.mockReset();
     invoke.mockReset();
+    isTauri.mockReturnValue(false);
     vi.resetModules();
   });
 
@@ -84,6 +86,22 @@ describe("biometricAvailability - a failing status call is not a free pass", () 
     checkStatus.mockRejectedValue(new Error("no plugin"));
     invoke.mockRejectedValue(new Error("no IPC"));
     expect(await availability()).toBe("unsupported");
+  });
+
+  it("GATES when both native IPC calls fail instead of treating a phone as desktop", async () => {
+    isTauri.mockReturnValue(true);
+    checkStatus.mockRejectedValue(new Error("plugin IPC failed"));
+    invoke.mockRejectedValue(new Error("core IPC failed"));
+    expect(await availability()).toBe("credential");
+  });
+
+  it("retries a failed platform check rather than caching an exemption", async () => {
+    isTauri.mockReturnValue(true);
+    invoke.mockRejectedValueOnce(new Error("transient IPC failure")).mockResolvedValue(false);
+    const fresh = await import("./biometric");
+    expect(await fresh.platformEnforcesLock()).toBe(true);
+    expect(await fresh.platformEnforcesLock()).toBe(false);
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 });
 

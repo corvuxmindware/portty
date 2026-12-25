@@ -8,6 +8,22 @@ version = "0.1.3"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Corvux Mindware"]
+# Measured MSRV floor (MSRV-001): the locked dependency set needs Rust 1.91
+# (iroh 1.0.3 declares rust-version 1.91; tokio-websockets 1.89 sits just
+# below it). Members inherit via `rust-version.workspace = true`, so a
+# dependency bump that raises the floor fails the build with cargo's
+# rust-version diagnostic instead of a raw compile error, and the CI MSRV
+# job (`.github/workflows/ci.yml`) keeps this claim honest.
+rust-version = "1.91"
+
+# Escalated lints every member opts into via `[lints] workspace = true`
+# (CARGOLINT-001). Both are allow-by-default, so CI's `-D warnings` cannot see
+# them without this table: `undocumented_unsafe_blocks` keeps every `unsafe`
+# block carrying a `// SAFETY:` contract, `missing_safety_doc` keeps `pub
+# unsafe fn`s documented.
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
